@@ -6649,6 +6649,9 @@ impl Meter {
             );
         }
         late_line(frames);
+        if let Some(line) = crate::meshemu::changed_line() {
+            tracing::info!("{line}");
+        }
         card_clock_line(frames, ms);
         crate::shadow::back_line(frames);
         let [card_passes, card_pieces, card_compares] =

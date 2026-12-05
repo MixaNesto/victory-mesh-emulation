@@ -59,6 +59,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// A mesh program's compute form: what it writes.
+    pub mesh_emu: Option<super::mesh_emu::MeshEmu>,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -78,6 +80,8 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Mesh: lower the program in its compute form (`mesh_emu`).
+    pub mesh_emu: bool,
 }
 
 enum Stop {
@@ -227,6 +231,9 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh emulation: the group number and whether the draw's slots hold it
+    /// (made in the entry block).
+    emu_group: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1432,6 +1439,7 @@ impl<'a> Lower<'a> {
         };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
+            s.mesh_emu = x.mesh_emu;
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -1541,6 +1549,7 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            emu_group: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2155,8 +2164,25 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let mesh_emu = match self.s.mesh {
+            Some(m) if self.s.mesh_emu => {
+                let emu = super::mesh_emu::MeshEmu {
+                    threads: self.s.threads.expect("mesh")[0],
+                    vertices: m.max_vertices,
+                    primitives: m.max_primitives,
+                    vertex_dwords: self.emu_vertex_dwords(),
+                    outputs: super::mesh_emu::outputs_part(&self.s.outputs),
+                };
+                // A compute shader: its outputs are the slots.
+                self.s.outputs.clear();
+                self.s.prims.clear();
+                Some(emu)
+            }
+            _ => None,
+        };
         Ok(Lowered {
             wave_size,
+            mesh_emu,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -2248,8 +2274,13 @@ impl<'a> Lower<'a> {
             }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
-                    unreachable!()
+                let g = if self.s.mesh_emu {
+                    self.emu_group().0
+                } else {
+                    let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+                        unreachable!()
+                    };
+                    g
                 };
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
@@ -2327,6 +2358,74 @@ impl<'a> Lower<'a> {
             self.s
                 .op(entry, name, Attr::ReadNone, self.s.t.i32, opcode, &[c]),
         )
+    }
+
+    /// Mesh emulation: the group number (`group_base + SV_GroupID.x`, the
+    /// group's slots) and whether the draw's slots hold it (`< max_groups`).
+    fn emu_group(&mut self) -> (V, V) {
+        if let Some(g) = self.emu_group {
+            return g;
+        }
+        use super::mesh_emu::{EMU_GROUP_BASE, EMU_MAX_GROUPS};
+        let e = self.s.entry;
+        let Val::I32(id) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let base = self.emu_constant(EMU_GROUP_BASE);
+        let max = self.emu_constant(EMU_MAX_GROUPS);
+        let g = self.s.m.bin(e, Bin::Add, id, base);
+        let ok = self.s.m.cmp(e, pred::IULT, g, max);
+        self.emu_group = Some((g, ok));
+        (g, ok)
+    }
+
+    /// Mesh emulation: root constant `n` (`mesh_emu::EMU_*`), read in the
+    /// entry block.
+    fn emu_constant(&mut self, n: u32) -> V {
+        let e = self.s.entry;
+        let h = self.s.emu_constants();
+        let row = self.s.m.i32(0);
+        let ret = self.s.t.cbuf_ret;
+        let cb = self
+            .s
+            .op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, ret, 59, &[h, row]);
+        self.s.m.extract(e, cb, n)
+    }
+
+    /// Mesh emulation: dwords per vertex slot, four per output row.
+    fn emu_vertex_dwords(&self) -> u32 {
+        4 * self
+            .s
+            .outputs
+            .iter()
+            .filter_map(|e| e.row)
+            .max()
+            .map_or(0, |r| r + 1)
+    }
+
+    /// Mesh emulation: stores `values` (i32, channels from the first) at
+    /// byte `at` of the slot buffer.
+    fn emu_store(&mut self, at: V, values: &[V]) {
+        let ring = self.s.emu_ring_uav();
+        let c = self.cur;
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mut args = vec![ring, at, iu];
+        for k in 0..4 {
+            args.push(values.get(k).copied().unwrap_or(iu));
+        }
+        args.push(self.s.m.i8((1u8 << values.len()) - 1));
+        args.push(self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s
+            .op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    /// `a && b`, either one absent.
+    fn and_guard(&mut self, a: Option<V>, b: Option<V>) -> Option<V> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(self.s.m.bin(self.cur, Bin::And, a, b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn find_input(&self, row: u8, channel: u8) -> Option<(usize, u8)> {
@@ -4061,6 +4160,9 @@ impl<'a> Lower<'a> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
+        if self.s.mesh_emu {
+            return self.mesh_emu_prologue(mesh, threads);
+        }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
         // never reached: they come down to the lane count when the outputs
@@ -4119,6 +4221,52 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// Mesh emulation: the slot counts (the maxima cut to the lanes; no
+    /// output limit applies to memory) and the triangles no lane exports:
+    /// lane n writes triangle n of its group as culled first (its later
+    /// `exp prim` writes over it, in program order).
+    fn mesh_emu_prologue(&mut self, mut mesh: super::shader::Mesh, threads: u32) -> Result<(), Why> {
+        if !self.s.prims.is_empty() {
+            // Phase 4 (a pull from a per-primitive buffer), not yet.
+            return Err("per-primitive mesh outputs (mesh emulation)");
+        }
+        if self.s.outputs.iter().any(|e| e.row.is_none()) {
+            return Err("a mesh output without a register (mesh emulation)");
+        }
+        mesh.max_vertices = mesh.max_vertices.min(threads);
+        mesh.max_primitives = mesh.max_primitives.min(threads);
+        self.s.mesh = Some(mesh);
+        let flat = self.mesh_thread();
+        let (g, ok) = self.emu_group();
+        let in_lanes = (threads > mesh.max_primitives).then(|| {
+            let p = self.s.m.i32(mesh.max_primitives);
+            self.s.m.cmp(self.cur, pred::IULT, flat, p)
+        });
+        let guard = self.and_guard(Some(ok), in_lanes);
+        let at = self.begin_guarded(guard);
+        let (byte, first) = self.emu_triangle(g, flat);
+        self.emu_store(byte, &[first, first, first]);
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    /// Mesh emulation: the byte of triangle `t`'s slot in group `g`, and the
+    /// group's first vertex slot (`g * vertices`).
+    fn emu_triangle(&mut self, g: V, t: V) -> (V, V) {
+        let mesh = self.s.mesh.expect("mesh");
+        let c = self.cur;
+        let base = self.emu_constant(super::mesh_emu::EMU_INDEX_BASE);
+        let p = self.s.m.i32(mesh.max_primitives);
+        let slot = self.s.m.bin(c, Bin::Mul, g, p);
+        let slot = self.s.m.bin(c, Bin::Add, slot, t);
+        let k12 = self.s.m.i32(12);
+        let byte = self.s.m.bin(c, Bin::Mul, slot, k12);
+        let byte = self.s.m.bin(c, Bin::Add, base, byte);
+        let v = self.s.m.i32(mesh.max_vertices);
+        let first = self.s.m.bin(c, Bin::Mul, g, v);
+        (byte, first)
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -10319,6 +10467,9 @@ impl<'a> Lower<'a> {
         {
             return Err("a 16-bit output the stage data does not mark");
         }
+        if self.s.mesh_emu && primitive {
+            return Err("per-primitive mesh outputs (mesh emulation)");
+        }
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
@@ -10342,7 +10493,28 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
+            let mesh_guard = if self.s.mesh_emu {
+                let ok = self.emu_group().1;
+                self.and_guard(mesh_guard, Some(ok))
+            } else {
+                mesh_guard
+            };
             self.begin_guarded(mesh_guard)
+        } else {
+            None
+        };
+        // Mesh emulation: the byte of this lane's vertex slot.
+        let emu_vertex = if self.s.mesh_emu {
+            let (g, _) = self.emu_group();
+            let flat = self.mesh_thread();
+            let c = self.cur;
+            let v = self.s.m.i32(self.s.mesh.expect("mesh").max_vertices);
+            let slot = self.s.m.bin(c, Bin::Mul, g, v);
+            let slot = self.s.m.bin(c, Bin::Add, slot, flat);
+            let stride = self.s.m.i32(4 * self.emu_vertex_dwords());
+            let byte = self.s.m.bin(c, Bin::Mul, slot, stride);
+            let base = self.emu_constant(super::mesh_emu::EMU_VERTEX_BASE);
+            Some(self.s.m.bin(c, Bin::Add, base, byte))
         } else {
             None
         };
@@ -10365,6 +10537,16 @@ impl<'a> Lower<'a> {
                     .s
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
+            }
+            if let Some(vertex) = emu_vertex {
+                // The dword of the element's row and channel, as is (32-bit).
+                let el = &mut elements(self, primitive)[id];
+                el.usage |= 1 << col;
+                let dword = 4 * el.row.expect("checked") + u32::from(el.col + col);
+                let k = self.s.m.i32(4 * dword);
+                let at = self.s.m.bin(self.cur, Bin::Add, vertex, k);
+                self.emu_store(at, &[x]);
+                continue;
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
@@ -10423,6 +10605,12 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        let guard = if self.s.mesh_emu {
+            let ok = self.emu_group().1;
+            self.and_guard(guard, Some(ok))
+        } else {
+            guard
+        };
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -10445,6 +10633,23 @@ impl<'a> Lower<'a> {
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
+        }
+        if self.s.mesh_emu {
+            // Group-local indices made global: `g * vertices + local`, a
+            // culled triangle all on the group's first slot.
+            let (g, _) = self.emu_group();
+            let (byte, first) = self.emu_triangle(g, flat);
+            let c = self.cur;
+            let global: Vec<V> = indices
+                .iter()
+                .map(|&i| {
+                    let i = self.s.m.select(c, culled, z, i);
+                    self.s.m.bin(c, Bin::Add, first, i)
+                })
+                .collect();
+            self.emu_store(byte, &global);
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let mut args = vec![flat];
         for i in indices {
@@ -10970,6 +11175,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_emu: false,
         })
         .map(|_| ())
     }
@@ -11020,6 +11226,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_emu: false,
         })
     }
 
@@ -11131,6 +11338,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_emu: false,
         }).unwrap();
 
         let container =

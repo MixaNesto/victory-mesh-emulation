@@ -12,6 +12,10 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where a mesh program's compute form and its vertex shader find their slot
+/// buffer and its offsets (`mesh_emu`): `b0` root constants, `u0` / `t0` the
+/// buffer.
+pub const MESH_EMU_SPACE: u32 = 2;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -145,6 +149,13 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// With `mesh`: its compute form (`mesh_emu`), a compute shader that writes
+    /// the outputs to memory.
+    pub mesh_emu: bool,
+    /// The [`MESH_EMU_SPACE`] constants, slot buffer UAV and SRV handles.
+    emu_cbv: Option<V>,
+    emu_uav: Option<V>,
+    emu_srv: Option<V>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -209,6 +220,10 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_emu: false,
+            emu_cbv: None,
+            emu_uav: None,
+            emu_srv: None,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -357,6 +372,63 @@ impl Shader {
         h
     }
 
+    /// `register` of `class` (0 SRV, 1 UAV, 2 CBV) in [`MESH_EMU_SPACE`],
+    /// made in the entry block and annotated with `props`.
+    fn emu_handle(&mut self, class: u8, props: (u32, u32)) -> V {
+        let z = self.m.i32(0);
+        let bind = [z, z, self.m.i32(MESH_EMU_SPACE), self.m.i8(class)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, z, f],
+        );
+        self.annotate(block, h, props.0, props.1)
+    }
+
+    /// The mesh emulation's root constants (`b0` in [`MESH_EMU_SPACE`],
+    /// `mesh_emu::EMU_CONSTANTS` dwords).
+    pub fn emu_constants(&mut self) -> V {
+        if let Some(h) = self.emu_cbv {
+            return h;
+        }
+        let h = self.emu_handle(2, (13, super::mesh_emu::EMU_CONSTANTS * 4));
+        self.emu_cbv = Some(h);
+        h
+    }
+
+    /// The mesh emulation's slot buffer, written (`u0` in [`MESH_EMU_SPACE`]).
+    pub fn emu_ring_uav(&mut self) -> V {
+        if let Some(h) = self.emu_uav {
+            return h;
+        }
+        let h = self.emu_handle(1, (11 | 0x1000, 0));
+        self.flags |= flags::RAW_BUFFERS;
+        self.emu_uav = Some(h);
+        h
+    }
+
+    /// The mesh emulation's slot buffer, read (`t0` in [`MESH_EMU_SPACE`]).
+    pub fn emu_ring_srv(&mut self) -> V {
+        if let Some(h) = self.emu_srv {
+            return h;
+        }
+        let h = self.emu_handle(0, (11, 0));
+        self.flags |= flags::RAW_BUFFERS;
+        self.emu_srv = Some(h);
+        h
+    }
+
+    /// The mesh state the container declares: none for a compute form.
+    fn mesh_stage(&self) -> Option<Mesh> {
+        self.mesh.filter(|_| !self.mesh_emu)
+    }
+
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
@@ -483,6 +555,9 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || self.emu_cbv.is_some()
+            || self.emu_uav.is_some()
+            || self.emu_srv.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -533,24 +608,57 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
+            if self.emu_cbv.is_some() {
+                let size = super::mesh_emu::EMU_CONSTANTS * 4;
+                let arr = self.m.array(super::mesh_emu::EMU_CONSTANTS, self.t.i32);
+                let ty = self.m.named_struct("MeshEmuConstants", vec![arr]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, MESH_EMU_SPACE)),
+                    Some(i32c(&mut self, 0)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, size)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: MESH_EMU_SPACE,
+                    register: 0,
+                    dxil_kind: 13,
+                });
+            }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
+            // Raw buffer views: the root views, then the mesh emulation's.
+            let raw = |views: &[(u8, V)], emu: Option<V>| -> Vec<(u32, u32)> {
+                let mut out: Vec<(u32, u32)> =
+                    views.iter().map(|&(slot, _)| (ROOT_CBV_SPACE, u32::from(slot))).collect();
+                out.extend(emu.map(|_| (MESH_EMU_SPACE, 0)));
+                out
+            };
+            let srv_list = raw(&self.root_srvs, self.emu_srv);
+            let uav_list = raw(&self.root_uavs, self.emu_uav);
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            if !srv_list.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                for (n, (space, register)) in srv_list.into_iter().enumerate() {
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, register)),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
                         Some(i32c(&mut self, 0)),
@@ -559,15 +667,15 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
+                        space,
+                        register,
                         dxil_kind: 11,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            if !uav_list.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -576,7 +684,7 @@ impl Shader {
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
                 let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
+                for (n, (space, register)) in uav_list.into_iter().enumerate() {
                     // Id, variable, name, space, lower bound, range size,
                     // shape (11: raw buffer), globally coherent, counter,
                     // rasterizer ordered, no extra properties.
@@ -584,8 +692,8 @@ impl Shader {
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, register)),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
                         Some(no),
@@ -596,8 +704,8 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 7,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
+                        space,
+                        register,
                         dxil_kind: 11,
                     });
                 }
@@ -645,7 +753,7 @@ impl Shader {
             self.m.named_md("dx.resources", vec![r]);
         }
 
-        let graphics = self.threads.is_none() || self.mesh.is_some();
+        let graphics = self.threads.is_none() || self.mesh_stage().is_some();
         if graphics {
             // shortcut: every output is declared to depend on every input; the
             // exact sets need a dependence pass. Drivers read this state.
@@ -658,7 +766,7 @@ impl Shader {
             let (ni, no) = (scalars(&self.inputs), scalars(&self.outputs));
             let mut view = vec![ni, no];
             // Mesh shaders have no inputs: then the primitive outputs' count.
-            if self.mesh.is_some() {
+            if self.mesh_stage().is_some() {
                 view.push(scalars(&self.prims));
             }
             for _ in 0..ni {
@@ -715,7 +823,7 @@ impl Shader {
         if let Some(threads) = self.threads {
             let t = threads.map(|n| Some(i32c(&mut self, n)));
             let t = self.m.md_node(t.to_vec());
-            match self.mesh {
+            match self.mesh_stage() {
                 // Mesh state (tag 9): threads, maximum vertices and
                 // primitives, topology, payload bytes.
                 Some(mesh) => {
@@ -760,7 +868,7 @@ impl Shader {
         self.m.named_md("dx.valver", vec![version]);
         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
         let (name, kind) = match (self.threads, self.pixel) {
-            _ if self.mesh.is_some() => ("ms", 13u32),
+            _ if self.mesh_stage().is_some() => ("ms", 13u32),
             _ if self.geometry.is_some() => ("gs", 2),
             (Some(_), _) => ("cs", 5u32),
             (None, true) => ("ps", 0),
@@ -824,7 +932,7 @@ impl Shader {
             inputs: &self.inputs,
             outputs: &self.outputs,
             prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            mesh: self.mesh_stage().map(|m| (m, self.lds_dwords * 4)),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
@@ -834,7 +942,7 @@ impl Shader {
         let psg1 = container::signature(&self.prims, false);
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
-        if self.mesh.is_some() {
+        if self.mesh_stage().is_some() {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);

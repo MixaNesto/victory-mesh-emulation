@@ -144,6 +144,19 @@ impl Host {
         &self,
         stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
     ) -> Result<ID3D12RootSignature, String> {
+        self.root_signature_emu(stages, None).map(|r| r.0)
+    }
+
+    /// As [`Host::root_signature_for`], and with `emu` (whether the slot
+    /// buffer is written, the visibility) the mesh emulation's bindings
+    /// last: its root constants (`b0` of `MESH_EMU_SPACE`), then a table of
+    /// one descriptor, the slot buffer's raw UAV (`u0`) or SRV (`t0`). Also
+    /// the root parameter of the constants.
+    pub fn root_signature_emu(
+        &self,
+        stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
+        emu: Option<(bool, D3D12_SHADER_VISIBILITY)>,
+    ) -> Result<(ID3D12RootSignature, u32), String> {
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = stages
             .iter()
             .map(|&(s, vis)| D3D12_ROOT_PARAMETER1 {
@@ -184,6 +197,44 @@ impl Host {
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+        let emu_param = params.len() as u32;
+        let range = emu.map(|(uav, _)| D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: if uav {
+                D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+            } else {
+                D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+            },
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: super::MESH_EMU_SPACE,
+            // The host rewrites the reserved view only between frames.
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+            OffsetInDescriptorsFromTableStart: 0,
+        });
+        if let (Some((_, vis)), Some(range)) = (emu, &range) {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: super::MESH_EMU_SPACE,
+                        Num32BitValues: super::EMU_CONSTANTS,
+                    },
+                },
+                ShaderVisibility: vis,
+            });
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: range,
+                    },
+                },
+                ShaderVisibility: vis,
             });
         }
         let mut samplers = Vec::new();
@@ -232,7 +283,8 @@ impl Host {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            self.device.CreateRootSignature(0, bytes).map_err(err)
+            let root = self.device.CreateRootSignature(0, bytes).map_err(err)?;
+            Ok((root, emu_param))
         }
     }
 
@@ -601,7 +653,35 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        mesh_emu: None,
     }
+}
+
+/// The mesh emulation's pipelines ([`Host::mesh_emu_pipelines`]).
+#[cfg(test)]
+pub struct EmuPipelines {
+    pub cs_root: ID3D12RootSignature,
+    pub cs_pso: ID3D12PipelineState,
+    /// Root parameter of the emulation's constants (its table next).
+    pub cs_param: u32,
+    pub gfx_root: ID3D12RootSignature,
+    pub gfx_pso: ID3D12PipelineState,
+    pub gfx_param: u32,
+}
+
+/// The compute pass of an emulated mesh draw ([`Host::draw_with`]).
+#[cfg(test)]
+pub struct EmuPass<'a> {
+    pub emu: &'a super::MeshEmu,
+    pub cs_root: &'a ID3D12RootSignature,
+    pub cs: &'a ID3D12PipelineState,
+    pub cs_param: u32,
+    pub gfx_param: u32,
+    /// Groups the slots hold (`max_groups`, and the draw's); fewer than
+    /// `Draw::mesh_groups` tests the bounds check.
+    pub max_groups: u32,
+    /// Groups per Dispatch (`group_base` moves by it).
+    pub part: u32,
 }
 
 /// A root argument for [`Host::draw`].
@@ -645,6 +725,63 @@ impl Host {
         root: &ID3D12RootSignature,
         pso: &ID3D12PipelineState,
         d: &Draw,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_with(root, pso, d, None)
+    }
+
+    /// The mesh emulation's pipelines for `cs` (a compute form), its vertex
+    /// shader `vs` and the pixel shader `ps`: the compute root signature
+    /// (`cs`'s user data at parameter 0, every parameter visible to all
+    /// stages) and the graphics one (`vs`'s user data at 0, `ps`'s at 1), each
+    /// with the emulation's bindings last.
+    pub fn mesh_emu_pipelines(
+        &self,
+        cs: &HostShader,
+        vs: &[u8],
+        ps: &HostShader,
+    ) -> Result<EmuPipelines, String> {
+        let (cs_root, cs_param) =
+            self.root_signature_emu(&[(cs, D3D12_SHADER_VISIBILITY_ALL)], Some((true, D3D12_SHADER_VISIBILITY_ALL)))?;
+        let cs_pso = self.compute_pipeline_with(&cs_root, &cs.dxil)?;
+        let vs_host = HostShader {
+            stage: crate::native::HwStage::Vs,
+            dxil: vs.to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            mesh_emu: None,
+        };
+        let (gfx_root, gfx_param) = self.root_signature_emu(
+            &[(&vs_host, D3D12_SHADER_VISIBILITY_VERTEX), (ps, D3D12_SHADER_VISIBILITY_PIXEL)],
+            Some((false, D3D12_SHADER_VISIBILITY_VERTEX)),
+        )?;
+        let gfx_pso = self.pipeline_with(&gfx_root, vs, &ps.dxil)?;
+        Ok(EmuPipelines {
+            cs_root,
+            cs_pso,
+            cs_param,
+            gfx_root,
+            gfx_pso,
+            gfx_param,
+        })
+    }
+
+    /// As [`Host::draw`], or with `emu` the mesh emulation: the compute form
+    /// writes its slots (`Draw::mesh_groups` groups, in Dispatches of
+    /// `EmuPass::part`), then one indexed draw reads them. Root argument 0
+    /// of `d` goes to the compute form, the others to the draw. The slot
+    /// buffer's two views sit at reserved indices past the textures, made
+    /// once: the heaps stay bound throughout.
+    pub fn draw_with(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Draw,
+        emu: Option<&EmuPass>,
     ) -> Result<Vec<[f32; 4]>, String> {
         let dev = &self.device;
         let (w, h) = d.size;
@@ -731,7 +868,7 @@ impl Host {
             let views: ID3D12DescriptorHeap = dev
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: d.textures.len().max(1) as u32,
+                    NumDescriptors: (d.textures.len() + if emu.is_some() { 2 } else { 0 }).max(1) as u32,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     ..Default::default()
                 })
@@ -837,8 +974,109 @@ impl Host {
                 Some(vb)
             };
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(sampler_heap.clone())]);
+            // Mesh emulation: the slot buffer, its views at the reserved
+            // indices, the compute pass.
+            let mut emu_draw = None;
+            if let Some(e) = emu {
+                let vertex_base = 256u64;
+                let index_base = (vertex_base + e.emu.vertex_bytes(e.max_groups)).next_multiple_of(256);
+                let size = (index_base + e.emu.index_bytes(e.max_groups)).next_multiple_of(256);
+                let ring = make(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    &D3D12_RESOURCE_DESC {
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..buf_desc(size)
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                )?;
+                let first = d.textures.len();
+                let mut at = views.GetCPUDescriptorHandleForHeapStart();
+                at.ptr += first * view_size;
+                let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            NumElements: (size / 4) as u32,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                dev.CreateUnorderedAccessView(&ring, None, Some(&uav), at);
+                at.ptr += view_size;
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            NumElements: (size / 4) as u32,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                dev.CreateShaderResourceView(&ring, Some(&srv), at);
+                let table = |n: usize| {
+                    let mut at = views.GetGPUDescriptorHandleForHeapStart();
+                    at.ptr += ((first + n) * view_size) as u64;
+                    at
+                };
+                list.ResourceBarrier(&[transition(
+                    &ring,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list.SetComputeRootSignature(e.cs_root);
+                list.SetPipelineState(e.cs);
+                for (param, arg) in d.roots.iter().filter(|r| r.0 == 0) {
+                    match arg {
+                        Root::Constants(data) => list.SetComputeRoot32BitConstants(
+                            *param,
+                            data.len() as u32,
+                            data.as_ptr().cast(),
+                            0,
+                        ),
+                        Root::Table { sampler, index } => {
+                            let (heap, size) = if *sampler {
+                                (&sampler_heap, sampler_size)
+                            } else {
+                                (&views, view_size)
+                            };
+                            let mut at = heap.GetGPUDescriptorHandleForHeapStart();
+                            at.ptr += (index * size) as u64;
+                            list.SetComputeRootDescriptorTable(*param, at);
+                        }
+                        Root::View { .. } => return Err("root views in a draw".into()),
+                    }
+                }
+                list.SetComputeRootDescriptorTable(e.cs_param + 1, table(0));
+                let part = e.part.max(1);
+                let mut start = 0;
+                while start < d.mesh_groups {
+                    let n = part.min(d.mesh_groups - start);
+                    let constants = [vertex_base as u32, index_base as u32, e.max_groups, start];
+                    list.SetComputeRoot32BitConstants(e.cs_param, 4, constants.as_ptr().cast(), 0);
+                    list.Dispatch(n, 1, 1);
+                    start += n;
+                }
+                list.ResourceBarrier(&[transition(
+                    &ring,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                )]);
+                list.SetPipelineState(pso);
+                emu_draw = Some((ring, vertex_base, index_base, table(1)));
+            }
             list.SetGraphicsRootSignature(root);
-            for (param, arg) in &d.roots {
+            if let (Some(e), Some((_, vertex_base, index_base, srv))) = (emu, &emu_draw) {
+                let constants = [*vertex_base as u32, *index_base as u32, e.max_groups, 0];
+                list.SetGraphicsRoot32BitConstants(e.gfx_param, 4, constants.as_ptr().cast(), 0);
+                list.SetGraphicsRootDescriptorTable(e.gfx_param + 1, *srv);
+            }
+            for (param, arg) in d.roots.iter().filter(|r| emu.is_none() || r.0 != 0) {
                 match arg {
                     Root::Constants(data) => list.SetGraphicsRoot32BitConstants(
                         *param,
@@ -882,7 +1120,14 @@ impl Host {
                     }]),
                 );
             }
-            if d.mesh_groups > 0 {
+            if let (Some(e), Some((ring, _, index_base, _))) = (emu, &emu_draw) {
+                list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: ring.GetGPUVirtualAddress() + index_base,
+                    SizeInBytes: e.emu.index_bytes(e.max_groups) as u32,
+                    Format: DXGI_FORMAT_R32_UINT,
+                }));
+                list.DrawIndexedInstanced(e.emu.index_count(e.max_groups) as u32, 1, 0, 0, 0);
+            } else if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
             } else {
@@ -952,6 +1197,7 @@ impl Host {
             }
             readback.Unmap(0, None);
             drop(keep);
+            drop(emu_draw);
             Ok(out)
         }
     }

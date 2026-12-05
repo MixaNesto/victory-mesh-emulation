@@ -56,6 +56,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod meshemu;
+#[cfg(windows)]
 mod shadow;
 pub mod signature;
 #[cfg(windows)]
