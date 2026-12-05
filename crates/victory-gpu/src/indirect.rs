@@ -222,6 +222,117 @@ void mesh_batch(uint lane : SV_GroupIndex) {
         dst_args.Store3(lane * 12, mesh_args[lane]);
     }
 }
+// Emulated indirect mesh dispatches (`crate::meshemu`): the records' group
+// counts, cut to what can run and to the groups the list's ring span holds,
+// as the dispatches of the compute form and the indexed draws of its slots.
+// One group: each 64 records are loaded at once, then lane 0 gives each its
+// groups in order (the list's budget first, as for a mesh record, then the
+// span), then they are stored at once. Record i's slots start at the span's
+// group `first` (the groups before it are earlier records'); the program
+// sees its own group numbers from 0, as natively, so its slots' bases move
+// instead. Out:
+//   byte 0: the active records (the count both executions read);
+//   EMU_DISPATCHES + 20 i: record i's vertex and index slot bases (root
+//     constants of the multi-record signature), then its dispatch (x, 1, 1);
+//   EMU_DISPATCHES + 20 records + 24 i: its vertex slot base (a root
+//     constant of the vertex shader: its indices name its slots from its
+//     base, and SV_VertexID need not count a base vertex), then its draw
+//     (x * indices, 1, first * indices, 0, 0).
+#define EMU_RS "RootConstants(num32BitConstants=10, b1), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+cbuffer EmuRecord : register(b1) {
+    uint emu_stride;
+    uint emu_records;
+    uint emu_args_offset;
+    uint emu_has_count;
+    uint emu_count_offset;
+    // Groups the span holds, the indices of a group's triangle slots, the
+    // bytes of its vertex slots, and the span's vertex and index bases.
+    uint emu_cap;
+    uint emu_indices;
+    uint emu_vertex_bytes;
+    uint emu_vertex_base;
+    uint emu_index_base;
+};
+static const uint EMU_DISPATCHES = 16;
+// The budget buffer's word where cut records are counted.
+static const uint EMU_CLAMPED = 60;
+groupshared uint3 emu_asked[64];
+groupshared uint2 emu_given[64];
+groupshared uint4 emu_state;   // next group, spent budget, cut records, emptied
+groupshared uint4 emu_noted;   // largest asked, asked in all, nonempty, seen
+
+[RootSignature(EMU_RS)]
+[numthreads(64, 1, 1)]
+void mesh_emu(uint lane : SV_GroupIndex) {
+    uint active = emu_records;
+    if ((emu_has_count & 1u) != 0) {
+        active = min(active, count_buf.Load(emu_count_offset));
+    }
+    if (lane == 0) {
+        emu_state = uint4(0, min(budget.Load(0), BUDGET), 0, budget.Load(28));
+        emu_noted = uint4(budget.Load(4), budget.Load(8), budget.Load(16), budget.Load(12));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint chunk = 0; chunk < active; chunk += 64) {
+        uint i = chunk + lane;
+        if (i < active) {
+            emu_asked[lane] = src_args.Load3(emu_args_offset + i * emu_stride);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane == 0) {
+            uint4 st = emu_state;
+            uint4 nt = emu_noted;
+            uint n = min(active - chunk, 64u);
+            for (uint j = 0; j < n; j++) {
+                uint3 a = emu_asked[j];
+                nt.x = max(nt.x, a.x);
+                nt.y += min(a.x, 1u << 24);
+                nt.z += a.x != 0u ? 1u : 0u;
+                nt.w += 1u;
+                // The console's mesh dispatches are one-dimensional.
+                uint x = (a.y == 0u || a.z == 0u) ? 0u : a.x;
+                bool cut = x > 65535u || a.y > 1u || a.z > 1u;
+                x = min(x, 65535u);
+                uint cost = x * 128u;
+                if (cost > BUDGET - st.y) {
+                    x = 0;
+                    st.w += 1u;
+                }
+                st.y = min(st.y + cost, BUDGET);
+                if (x > emu_cap - st.x) {
+                    x = emu_cap - st.x;
+                    cut = true;
+                }
+                st.z += cut ? 1u : 0u;
+                emu_given[j] = uint2(st.x, x);
+                st.x += x;
+            }
+            emu_state = st;
+            emu_noted = nt;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (i < active) {
+            uint2 g = emu_given[lane];
+            uint vertex_base = emu_vertex_base + g.x * emu_vertex_bytes;
+            uint at = EMU_DISPATCHES + i * 20u;
+            dst_args.Store4(at, uint4(vertex_base, emu_index_base + g.x * emu_indices * 4u, g.y, 1u));
+            dst_args.Store(at + 16u, 1u);
+            at = EMU_DISPATCHES + emu_records * 20u + i * 24u;
+            dst_args.Store4(at, uint4(vertex_base, g.y * emu_indices, 1u, g.x * emu_indices));
+            dst_args.Store2(at + 16u, uint2(0u, 0u));
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0) {
+        dst_args.Store(0, active);
+        uint4 st = emu_state;
+        uint4 nt = emu_noted;
+        budget.Store4(0, uint4(st.y, nt.x, nt.y, nt.w));
+        budget.Store(16, nt.z);
+        budget.Store(28, st.w);
+        budget.Store(EMU_CLAMPED, budget.Load(EMU_CLAMPED) + st.z);
+    }
+}
 "#;
 
 struct Clamp {
@@ -299,7 +410,7 @@ impl MeshBatch {
             clamp,
             &list.list,
             &bounded,
-            [0; 7],
+            &[0; 7],
             [src_gpu, offsets_gpu, dst_gpu, budget],
             1,
         );
@@ -484,6 +595,118 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     record_clamp_as(c, &list.list, &dst, budget, src, None, spec, IN_PARTS).then_some(dst)
 }
 
+/// The clamp of an emulated indirect mesh dispatch's records (HLSL
+/// `mesh_emu`): where its output puts the dispatches, the bytes of each
+/// (two root constants, the slots' bases, and the dispatch), and of each
+/// draw (a root constant, the vertex slots' base, and the indexed draw).
+pub(crate) const MESH_EMU_DISPATCHES: u64 = 16;
+pub(crate) const MESH_EMU_DISPATCH_BYTES: u32 = 20;
+pub(crate) const MESH_EMU_DRAW_BYTES: u32 = 24;
+/// The byte of the list's budget buffer where it counts the records it cut.
+pub(crate) const MESH_EMU_CLAMPED: u64 = 60;
+
+/// Where the draws of [`bound_mesh_emu`]'s output for `records` records
+/// start.
+pub(crate) fn mesh_emu_draws(records: u32) -> u64 {
+    MESH_EMU_DISPATCHES + u64::from(records) * u64::from(MESH_EMU_DISPATCH_BYTES)
+}
+
+/// What [`bound_mesh_emu`] gives records: the groups the span holds, and
+/// per group its indices and the bytes of its vertex slots; the span's
+/// vertex and index slot bases.
+pub(crate) struct EmuSpan {
+    pub(crate) cap: u32,
+    pub(crate) indices: u32,
+    pub(crate) vertex_bytes: u32,
+    pub(crate) vertex_base: u32,
+    pub(crate) index_base: u32,
+}
+
+/// Records, in `list`, the clamp of up to `records` mesh dispatch records
+/// `stride` bytes apart from `src` (bounded by the count at `count` when
+/// given) for an emulated mesh pipeline's `span`: into a device-local
+/// scratch buffer (left in `INDIRECT_ARGUMENT`) laid out as the HLSL
+/// `mesh_emu` says. Groups of the span are given to records in order until
+/// its `cap`; each record cut is counted in the list's budget buffer
+/// ([`MESH_EMU_CLAMPED`]).
+/// Replaces the list's compute root signature and pipeline. `None` if the
+/// clamp or alignment is not available.
+pub(crate) fn bound_mesh_emu(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (stride, records): (u32, u32),
+    span: &EmuSpan,
+) -> Option<ID3D12Resource> {
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    let c = CLAMP
+        .get_or_init(|| {
+            let device = &host()?.device;
+            make_entry(device, s!("mesh_emu"))
+                .inspect_err(|error| tracing::warn!(%error, "mesh emulation: no argument clamp for indirect mesh dispatches"))
+                .ok()
+        })
+        .as_ref()?;
+    let bytes = validate_layout((10, stride, records), src.1, count.map(|(_, off)| off))?;
+    let out = mesh_emu_draws(records) + u64::from(records) * u64::from(MESH_EMU_DRAW_BYTES);
+    let (budget, dst) = (list.budget()?, list.indirect_scratch(out)?);
+    let (src_gpu, args_offset, count_gpu, has_count, count_offset) = addresses(src, count, bytes)?;
+    // SAFETY: a live buffer.
+    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() };
+    let constants = [
+        stride,
+        records,
+        args_offset,
+        has_count,
+        count_offset,
+        span.cap,
+        span.indices,
+        span.vertex_bytes,
+        span.vertex_base,
+        span.index_base,
+    ];
+    record_gpu_clamp(c, &list.list, &dst, &constants, [src_gpu, count_gpu, dst_gpu, budget], 1);
+    Some(dst)
+}
+
+/// The host addresses the clamp reads, for records of `bytes` at `src` and
+/// the count at `count`: the arguments' base and offset (rebased when the
+/// offset does not fit 32 bits), the count's base, whether there is one,
+/// and its offset. `None` if any is not 4-byte aligned.
+fn addresses(
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    bytes: u64,
+) -> Option<(u64, u32, u64, u32, u32)> {
+    // SAFETY: a live D3D12 buffer resource.
+    let src_base = unsafe { src.GetGPUVirtualAddress() };
+    if !src_base.is_multiple_of(4) {
+        return None;
+    }
+    let (src_gpu, args_offset) = match src_offset
+        .checked_add(bytes)
+        .filter(|&end| end <= u64::from(u32::MAX))
+    {
+        Some(_) => (src_base, src_offset as u32),
+        None => (src_base.checked_add(src_offset)?, 0),
+    };
+    let (count_gpu, has_count, count_offset) = match count {
+        Some((buf, off)) => {
+            // SAFETY: a live D3D12 buffer resource.
+            let base = unsafe { buf.GetGPUVirtualAddress() };
+            if !base.is_multiple_of(4) {
+                return None;
+            }
+            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
+                Some(_) => (base, 1u32, off as u32),
+                None => (base.checked_add(off)?, 1u32, 0u32),
+            }
+        }
+        None => (src_gpu, 0u32, 0u32),
+    };
+    Some((src_gpu, args_offset, count_gpu, has_count, count_offset))
+}
+
 /// Bits of the clamp's `has_count`.
 const AHEAD: u32 = 2;
 const IN_PARTS: u32 = 4;
@@ -522,41 +745,15 @@ fn record_clamp_as(
     ) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    // SAFETY: a live D3D12 buffer resource.
+    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() };
+    if !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
-    };
-    let (count_gpu, has_count, count_offset) = match count {
-        Some((buf, off)) => {
-            // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
-                return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
-        }
-        None => (src_gpu, 0u32, 0u32),
+    let Some((src_gpu, args_offset, count_gpu, has_count, count_offset)) =
+        addresses((src, src_offset), count, bytes)
+    else {
+        return false;
     };
     let constants = [
         kind,
@@ -571,7 +768,7 @@ fn record_clamp_as(
         c,
         l,
         dst,
-        constants,
+        &constants,
         [src_gpu, count_gpu, dst_gpu, budget],
         records.div_ceil(64),
     );
@@ -582,7 +779,7 @@ fn record_gpu_clamp(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     dst: &ID3D12Resource,
-    constants: [u32; 7],
+    constants: &[u32],
     [src_gpu, count_gpu, dst_gpu, budget]: [u64; 4],
     groups: u32,
 ) {
@@ -621,7 +818,7 @@ fn record_gpu_clamp(
         if groups > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
-            l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
@@ -1471,7 +1668,7 @@ void main() {
             &clamp,
             &warp.list,
             &dst,
-            [0; 7],
+            &[0; 7],
             [src_gpu, offsets_gpu, dst_gpu, budget_gpu],
             1,
         );

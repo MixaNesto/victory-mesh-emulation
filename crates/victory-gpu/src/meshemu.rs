@@ -11,8 +11,8 @@
 //!   compute form, which writes vertex and triangle slots into the slot
 //!   ring ([`Ring`]), and `mesh_emu_vs` with the title's pixel shader and
 //!   graphics state, which draws them as an indexed triangle list
-//!   (`draw.rs`, `State::emulated_mesh`). Direct mesh dispatches only:
-//!   indirect ones are dropped and counted (Phase 3);
+//!   (`draw.rs`, `State::emulated_mesh`, and for indirect mesh dispatches
+//!   `State::emulated_indirect`);
 //! - `force`: the same on any host, including one with mesh shaders, which
 //!   then draws through the emulation too (to compare it with `off` on the
 //!   same device, WARP included).
@@ -26,6 +26,18 @@
 //! list's next one may reuse its block from the start (a wrap). With no
 //! free block, or a group larger than a block, the draw is dropped and
 //! counted: nothing is written past the ring, whose views end with it.
+//!
+//! `VICTORY_MESH_EMU_INDIRECT_MB` (default [`DEFAULT_INDIRECT_MB`], 2 to
+//! 512, at most half the ring): the span an indirect mesh dispatch writes
+//! its slots into. The CPU does not know an indirect dispatch's group
+//! count, so it cannot cut it into parts of a block: a list takes one span
+//! of that many consecutive blocks (from the ring's end; single blocks are
+//! taken from its start) with its first emulated indirect dispatch, and
+//! every such dispatch of the list fills it from its start, as many groups
+//! as it holds. The argument clamp cuts the groups to that; each record it
+//! cuts (the span is full, more than 65,535 groups, or a group count in y
+//! or z past one) is counted (`indirect_clamped` in the line), read from
+//! the list's budget buffer when the list is reset.
 //!
 //! The counts, logged once a second while they change (and at the first
 //! frame after they do): translated mesh shaders and those with
@@ -114,7 +126,7 @@ pub(crate) fn wanted(native: bool) -> bool {
 /// translated, reading barycentrics; shaders needing 64-bit typed atomics;
 /// compute forms made, refused; then the draws ([`Draws`]).
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
-const COUNTED: usize = 15;
+const COUNTED: usize = 18;
 const MESH: usize = 0;
 const MESH_PSG1: usize = 1;
 const PIXEL: usize = 2;
@@ -130,6 +142,9 @@ const GROUPS: usize = 11;
 const WRAPS: usize = 12;
 const DROPPED_FULL: usize = 13;
 const DROPPED_OTHER: usize = 14;
+const INDIRECT: usize = 15;
+const INDIRECT_RECORDS: usize = 16;
+const INDIRECT_CLAMPED: usize = 17;
 
 /// What happened to an emulated draw, for [`count`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,13 +155,18 @@ pub(crate) enum Draws {
     /// A direct mesh dispatch drawn: with `n` dispatch-and-draw parts and
     /// `groups` groups.
     Drawn { parts: u64, groups: u64 },
+    /// An indirect mesh dispatch drawn, of at most `records` records.
+    Indirect { records: u64 },
+    /// Records the argument clamp of indirect mesh dispatches cut (read
+    /// back from the GPU).
+    Clamped(u64),
     /// A list started over in its ring block.
     Wrap,
     /// Dropped: no free ring block for its list (all held by lists in
     /// flight), or a group larger than a block.
     DroppedFull,
-    /// Dropped otherwise: an indirect mesh dispatch (Phase 3), no view heap
-    /// bound for the ring's views, no ring.
+    /// Dropped otherwise: no view heap bound for the ring's views, no ring,
+    /// no argument clamp.
     DroppedOther,
 }
 
@@ -160,6 +180,14 @@ pub(crate) fn count(what: Draws) {
             COUNTS[GROUPS].fetch_add(groups, Relaxed);
             DRAWS
         }
+        Draws::Indirect { records } => {
+            COUNTS[INDIRECT_RECORDS].fetch_add(records, Relaxed);
+            INDIRECT
+        }
+        Draws::Clamped(records) => {
+            COUNTS[INDIRECT_CLAMPED].fetch_add(records, Relaxed);
+            return;
+        }
         Draws::Wrap => WRAPS,
         Draws::DroppedFull => DROPPED_FULL,
         Draws::DroppedOther => DROPPED_OTHER,
@@ -172,6 +200,13 @@ pub(crate) fn count(what: Draws) {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn draw_counts() -> [u64; 6] {
     [DRAWS, PARTS, GROUPS, WRAPS, DROPPED_FULL, DROPPED_OTHER].map(|i| COUNTS[i].load(Relaxed))
+}
+
+/// The indirect counters, for tests: dispatches drawn, their records,
+/// records clamped.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn indirect_counts() -> [u64; 3] {
+    [INDIRECT, INDIRECT_RECORDS, INDIRECT_CLAMPED].map(|i| COUNTS[i].load(Relaxed))
 }
 
 /// Counts a translated shader (once per container).
@@ -238,8 +273,9 @@ fn line(c: [u64; COUNTED]) -> String {
         "mesh emulation so far: {} mesh shaders translated, {} with per-primitive outputs (PSG1); \
          {} pixel shaders, {} reading barycentrics; {} shaders needing 64-bit typed atomics; \
          compute forms made {}, refused {}; emulated pipelines made {}, refused {}; \
-         draws {} in {} parts of {} groups, {} wraps; dropped {} for want of ring room, {} otherwise; \
-         ring blocks held {held} (most {peak}) of {} (VICTORY_MESH_EMULATION={:?})",
+         draws {} in {} parts of {} groups, {} wraps; indirect draws {} of {} records, \
+         indirect_clamped {}; dropped {} for want of ring room, {} otherwise; \
+         ring blocks held {held} (most {peak}) of {}, indirect spans of {} (VICTORY_MESH_EMULATION={:?})",
         c[MESH],
         c[MESH_PSG1],
         c[PIXEL],
@@ -253,15 +289,19 @@ fn line(c: [u64; COUNTED]) -> String {
         c[PARTS],
         c[GROUPS],
         c[WRAPS],
+        c[INDIRECT],
+        c[INDIRECT_RECORDS],
+        c[INDIRECT_CLAMPED],
         c[DROPPED_FULL],
         c[DROPPED_OTHER],
         ring_bytes() / BLOCK,
+        span_blocks(),
         mode(),
     )
 }
 
 /// The slot ring's default size in MiB.
-pub(crate) const DEFAULT_MB: u64 = 128;
+pub(crate) const DEFAULT_MB: u64 = 256;
 
 /// Bytes of the ring a list holds: one block. Its largest group (256
 /// vertices of 32 rows and 256 triangles) is 131 KiB.
@@ -280,6 +320,53 @@ pub(crate) fn ring_bytes() -> u64 {
     })
 }
 
+/// The indirect span's default size in MiB.
+pub(crate) const DEFAULT_INDIRECT_MB: u64 = 32;
+
+/// `VICTORY_MESH_EMU_INDIRECT_MB`, read once: the blocks of a list's span
+/// for indirect mesh dispatches.
+pub(crate) fn span_blocks() -> u32 {
+    #[cfg(test)]
+    if let Some(blocks) = SPAN.get() {
+        return blocks;
+    }
+    static BLOCKS: OnceLock<u32> = OnceLock::new();
+    *BLOCKS.get_or_init(|| {
+        let value = std::env::var("VICTORY_MESH_EMU_INDIRECT_MB").ok();
+        let blocks = parse_span(value.as_deref(), ring_bytes());
+        if value.is_some() {
+            tracing::info!(?value, mib = u64::from(blocks) * (BLOCK >> 20), "VICTORY_MESH_EMU_INDIRECT_MB");
+        }
+        blocks
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the span's blocks for lists that take theirs on this thread.
+    static SPAN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: `f` with the spans lists take on this thread `blocks` long.
+#[cfg(test)]
+pub(crate) fn with_span<T>(blocks: u32, f: impl FnOnce() -> T) -> T {
+    let before = SPAN.replace(Some(blocks));
+    let out = f();
+    SPAN.set(before);
+    out
+}
+
+/// Pure, for testing: MiB, clamped to 2..=512 and to half of a ring of
+/// `ring` bytes, in whole blocks.
+fn parse_span(value: Option<&str>, ring: u64) -> u32 {
+    let mb = value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_INDIRECT_MB)
+        .clamp(2, 512);
+    let most = (ring / BLOCK / 2).max(1);
+    ((mb << 20) / BLOCK).clamp(1, most) as u32
+}
+
 /// Pure, for testing: MiB, clamped to 8..=2048 (byte offsets in the ring
 /// are 32-bit in the shaders) and rounded down to whole blocks.
 fn parse_mb(value: Option<&str>) -> u64 {
@@ -292,12 +379,12 @@ fn parse_mb(value: Option<&str>) -> u64 {
 
 /// The slot ring: one device-local buffer that compute forms write slots
 /// into (through a raw UAV of all of it) and their draws read (a raw SRV
-/// and index buffer views), and its blocks no list holds.
+/// and index buffer views), and which of its blocks no list holds.
 pub(crate) struct Ring {
     pub(crate) buffer: ID3D12Resource,
     pub(crate) gpu: u64,
     pub(crate) bytes: u64,
-    free: Mutex<Vec<u32>>,
+    free: Mutex<Vec<bool>>,
 }
 
 /// Blocks held now, and the most held at once.
@@ -322,39 +409,78 @@ pub(crate) fn ring() -> Option<&'static Ring> {
             buffer,
             gpu,
             bytes,
-            // Taken from the end: the first block first.
-            free: Mutex::new((0..blocks).rev().collect()),
+            free: Mutex::new(vec![true; blocks as usize]),
         })
     })
     .as_ref()
 }
 
 impl Ring {
+    /// The first free block.
     fn take(&self) -> Option<u32> {
-        let block = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
-        let held = HELD[0].fetch_add(1, Relaxed) + 1;
-        HELD[1].fetch_max(held, Relaxed);
-        Some(block)
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let block = free.iter().position(|&f| f)?;
+        free[block] = false;
+        held(1);
+        Some(block as u32)
     }
 
-    fn give(&self, block: u32) {
-        HELD[0].fetch_sub(1, Relaxed);
-        self.free.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    /// The last `n` consecutive free blocks: their first. Spans come from
+    /// the end and single blocks from the start, so that single blocks
+    /// held by lists in flight do not cut every run of free blocks.
+    fn take_span(&self, n: u32) -> Option<u32> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let first = take_run(&mut free, n as usize)?;
+        held(u64::from(n));
+        Some(first as u32)
+    }
+
+    /// `n` blocks from `first` on are free again.
+    fn give(&self, first: u32, n: u32) {
+        HELD[0].fetch_sub(u64::from(n), Relaxed);
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        for f in &mut free[first as usize..(first + n) as usize] {
+            debug_assert!(!*f, "a ring block given back twice");
+            *f = true;
+        }
     }
 
     /// Blocks no list holds (tests).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn free_blocks(&self) -> usize {
-        self.free.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|&&f| f).count()
     }
 }
 
+fn held(n: u64) {
+    let now = HELD[0].fetch_add(n, Relaxed) + n;
+    HELD[1].fetch_max(now, Relaxed);
+}
+
+/// Pure, for testing: marks the last run of `n` free blocks taken and
+/// returns its first.
+fn take_run(free: &mut [bool], n: usize) -> Option<usize> {
+    if n == 0 || n > free.len() {
+        return None;
+    }
+    let mut run = 0;
+    for end in (0..free.len()).rev() {
+        run = if free[end] { run + 1 } else { 0 };
+        if run == n {
+            free[end..end + n].fill(false);
+            return Some(end);
+        }
+    }
+    None
+}
+
 /// A host list's block of the ring and the bytes it used of it since it
-/// last started over.
+/// last started over, and its span for indirect dispatches.
 #[derive(Default)]
 pub(crate) struct RingUse {
     block: Option<u32>,
     used: u64,
+    span: Option<(u32, u32)>,
 }
 
 impl RingUse {
@@ -387,11 +513,34 @@ impl RingUse {
         Some(at)
     }
 
+    /// The list's span for an indirect mesh dispatch (taken with its
+    /// first): its byte offset in the ring and its bytes. Every indirect
+    /// dispatch of the list fills it from the start, which is safe for the
+    /// reason a wrap is ([`RingUse::take`]). `None`: no run of free blocks
+    /// that long.
+    pub(crate) fn span(&mut self, ring: &Ring) -> Option<(u64, u64)> {
+        let (first, n) = match self.span {
+            Some(span) => span,
+            None => {
+                let n = span_blocks();
+                let span = (ring.take_span(n)?, n);
+                self.span = Some(span);
+                span
+            }
+        };
+        Some((u64::from(first) * BLOCK, u64::from(n) * BLOCK))
+    }
+
     /// Every submission of the list has run (or it is dropped): its block
-    /// goes back to the ring.
+    /// and span go back to the ring.
     pub(crate) fn give_back(&mut self) {
-        if let (Some(block), Some(ring)) = (self.block.take(), ring()) {
-            ring.give(block);
+        if let Some(ring) = ring() {
+            if let Some(block) = self.block.take() {
+                ring.give(block, 1);
+            }
+            if let Some((first, n)) = self.span.take() {
+                ring.give(first, n);
+            }
         }
         self.used = 0;
     }
@@ -425,5 +574,30 @@ mod tests {
         assert_eq!(parse_mb(Some("99999")), 2048 << 20, "byte offsets are 32-bit");
         assert_eq!(parse_mb(Some("13")), 12 << 20, "whole blocks");
         assert_eq!(parse_mb(Some("lots")), DEFAULT_MB << 20);
+    }
+
+    #[test]
+    fn the_span_size_reads_its_values() {
+        let ring = DEFAULT_MB << 20;
+        assert_eq!(parse_span(None, ring), (DEFAULT_INDIRECT_MB << 20) as u32 / BLOCK as u32);
+        assert_eq!(parse_span(Some("16"), ring), 8);
+        assert_eq!(parse_span(Some("1"), ring), 1, "at least a block");
+        assert_eq!(parse_span(Some("5"), ring), 2, "whole blocks");
+        assert_eq!(parse_span(Some("512"), ring), 64, "at most half the ring");
+        assert_eq!(parse_span(Some("512"), 8 << 20), 2);
+    }
+
+    #[test]
+    fn spans_are_the_last_free_runs() {
+        let mut free = vec![true; 8];
+        assert_eq!(take_run(&mut free, 3), Some(5));
+        assert_eq!(take_run(&mut free, 3), Some(2));
+        assert_eq!(take_run(&mut free, 3), None, "two left");
+        free[6] = true;
+        assert_eq!(take_run(&mut free, 2), Some(0), "a run cut by a held block is skipped");
+        assert_eq!(free, [false, false, false, false, false, false, true, false]);
+        assert_eq!(take_run(&mut free, 1), Some(6));
+        assert_eq!(take_run(&mut free, 0), None);
+        assert_eq!(take_run(&mut free, 9), None);
     }
 }

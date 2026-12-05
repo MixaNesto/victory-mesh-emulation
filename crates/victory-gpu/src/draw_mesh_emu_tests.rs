@@ -151,6 +151,8 @@ fn frame(host: &Host, t: &Target, record: impl FnOnce(&HostList)) -> Image {
     }
     list.close();
     host.execute(&[&list]);
+    // It has run: what the argument clamp counted is taken.
+    list.reset();
     let mut image = vec![[0f32; 4]; (SIZE * SIZE) as usize];
     // SAFETY: a read-back buffer the list has finished writing, as large as
     // the image.
@@ -285,6 +287,14 @@ fn leak(p: HostPipeline) -> &'static HostPipeline {
     Box::leak(Box::new(p))
 }
 
+/// The tests here one at a time: each fills the whole ring once, and they
+/// count draws in the same counters.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The direct emulated mesh path, whole: the image against the mesh
 /// shader's and the quads', draws one after another in a list, a dispatch
 /// in parts that wraps in the list's ring block, a draw dropped (and
@@ -297,6 +307,7 @@ fn emulated_mesh_draws_run_through_the_runtime() {
         eprintln!("no host device; skipped");
         return;
     };
+    let _serial = serial();
     let debug = host.take_messages().is_some();
     let native_host = host.mesh_shaders();
     eprintln!("host: mesh shaders {native_host}, debug layer {debug}");
@@ -467,6 +478,227 @@ fn emulated_mesh_draws_run_through_the_runtime() {
         None => eprintln!("no PC dxc.exe: the vertex shader draws were skipped"),
     }
     TEST_PIPELINE.set(None);
+    eprintln!("debug layer warnings: {}", warnings.len());
+    for w in warnings.iter().take(20) {
+        eprintln!("  {w}");
+    }
+}
+
+/// Title memory for indirect arguments: a title buffer of the process's
+/// own memory, registered as titles' are, whose host copy every
+/// submission brings up to date.
+struct TitleBuffer {
+    at: u64,
+    len: u64,
+}
+
+impl TitleBuffer {
+    const RESOURCE: usize = 0x7e57_4d45;
+
+    fn new(len: u64) -> TitleBuffer {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: new memory, the test's own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0, "title memory");
+        crate::shadow::register(Self::RESOURCE, at, len);
+        TitleBuffer { at, len }
+    }
+
+    /// `words` at byte `offset`.
+    fn write(&self, offset: u64, words: &[u32]) {
+        assert!(offset + 4 * words.len() as u64 <= self.len);
+        // SAFETY: inside the buffer's committed memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr(), (self.at + offset) as *mut u32, words.len());
+        }
+    }
+}
+
+impl Drop for TitleBuffer {
+    fn drop(&mut self) {
+        crate::shadow::unregister(Self::RESOURCE, self.at);
+        // The host copy may outlive it (lists keep theirs): the memory stays.
+    }
+}
+
+/// Columns `cols` (of the four quads) must be empty.
+fn empty_columns(image: &Image, what: &str, cols: std::ops::Range<u32>) {
+    let n = SIZE as usize;
+    for y in 0..n {
+        for x in 0..n {
+            if cols.contains(&((x * 4 / n) as u32)) {
+                assert_eq!(image[y * n + x], [0.0; 4], "{what}: texel ({x}, {y}) is drawn");
+            }
+        }
+    }
+}
+
+/// The emulated indirect mesh path through `State::execute_indirect`
+/// (kind 10): one record without a count buffer (a plain dispatch), several
+/// records with and without a count buffer (each record's groups numbered
+/// from 0, as natively, in its own slots), a count of 0, records cut to a
+/// small span (counted, nothing past the span), records with y past 1
+/// (cut and counted), several indirect and direct draws in one list (the
+/// span filled again), and a dispatch dropped when no span is free. The
+/// mesh shader's image (off) where the host has mesh shaders; no debug
+/// layer error throughout.
+#[test]
+fn emulated_indirect_mesh_draws_run_through_the_runtime() {
+    let Some(host) = crate::host::host() else {
+        eprintln!("no host device; skipped");
+        return;
+    };
+    let _serial = serial();
+    let debug = host.take_messages().is_some();
+    let native_host = host.mesh_shaders();
+    eprintln!("host: mesh shaders {native_host}, debug layer {debug}");
+    let mut warnings = Vec::new();
+
+    let ms = mesh_emu_sample::mesh(false, false).expect("the mesh form");
+    let cs = mesh_emu_sample::mesh(true, false).expect("the compute form");
+    let shaders: Vec<Arc<crate::pipeline::Shader>> = vec![
+        crate::pipeline::test_shader("mesh", ms, Some(cs)),
+        crate::pipeline::test_shader("pixel", mesh_emu_sample::pixel(), None),
+    ];
+    let g = test_graphics(FORMAT, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    let emulated = leak(
+        meshemu::with_mode(Mode::Force, || HostPipeline::new(&shaders, Some(&g))).expect("the emulated pipeline"),
+    );
+    assert!(emulated.emu.is_some());
+    let native = native_host.then(|| {
+        leak(meshemu::with_mode(Mode::Off, || HostPipeline::new(&shaders, Some(&g))).expect("the mesh pipeline"))
+    });
+    no_errors(host, "pipelines", &mut warnings);
+    let heap = [
+        crate::descriptor::test_heap(false, 64),
+        crate::descriptor::test_heap(true, 16),
+    ];
+    let t = target(host);
+    let ring = meshemu::ring().expect("the slot ring");
+    let blocks = (ring.bytes / BLOCK) as usize;
+
+    // The arguments: records 16 bytes apart, their fourth word garbage the
+    // clamp must not read as anything.
+    const KIND: u32 = 10;
+    const STRIDE: u32 = 16;
+    let title = TitleBuffer::new(64 << 10);
+    let records = |at: u64, list: &[[u32; 3]]| {
+        let words: Vec<u32> = list.iter().flat_map(|r| [r[0], r[1], r[2], 0xdead_beef]).collect();
+        title.write(at, &words);
+    };
+    let (single, several, counter, big, bigs, zero) = (0u64, 256, 1024, 2048, 2304, 2560);
+    records(single, &[[4, 1, 1]]);
+    // Record 1 asks for two groups in y: cut to one row (and counted), as
+    // the native clamp cuts it.
+    records(several, &[[1, 1, 1], [3, 2, 1], [0, 1, 1], [4, 1, 1]]);
+    title.write(counter, &[3]);
+    title.write(zero, &[0]);
+    // Past what a span of one block holds (13,793 groups of the sample).
+    records(big, &[[65_535, 1, 1]]);
+    records(bigs, &[[13_000, 1, 1], [4_000, 1, 1]]);
+    let at = |offset: u64| title.at + offset;
+
+    let run = |p: &'static HostPipeline, (max, args, count): (u32, u64, Option<u64>)| {
+        move |list: &HostList| {
+            let ran = state(heap, p).execute_indirect(list, (KIND, STRIDE, max), at(args), count.map(at));
+            assert!(ran, "the indirect mesh dispatch ran");
+        }
+    };
+    let counts = meshemu::indirect_counts;
+    // Each case: the emulated image, the counters' change (draws, records,
+    // records cut), and the mesh shader's image where there is one.
+    let mut case = |what: &str, call: (u32, u64, Option<u64>), span: Option<u32>, reference: bool| {
+        let before = counts();
+        let image = match span {
+            Some(blocks) => meshemu::with_span(blocks, || frame(host, &t, run(emulated, call))),
+            None => frame(host, &t, run(emulated, call)),
+        };
+        no_errors(host, what, &mut warnings);
+        let after = counts();
+        assert_eq!(ring.free_blocks(), blocks, "{what}: the list's span came back");
+        if let Some(n) = native.filter(|_| reference) {
+            let mesh = frame(host, &t, run(n, call));
+            no_errors(host, &format!("{what} (mesh shader)"), &mut warnings);
+            assert_eq!(image, mesh, "{what}: off and force differ");
+        }
+        (image, std::array::from_fn::<u64, 3, _>(|i| after[i] - before[i]))
+    };
+
+    // 1. One record, no count buffer: a plain dispatch of (4, 1, 1).
+    let (one, d) = case("one record", (1, single, None), None, true);
+    check_quads(&one, "one record", 0..4);
+    assert_eq!(d, [1, 1, 0]);
+
+    // 2. Four records, three by the count buffer: columns 0 (record 0) and
+    // 0 to 2 (record 1, its groups numbered from 0); record 2 is empty and
+    // record 3 is past the count.
+    let (counted, d) = case("records by a count buffer", (4, several, Some(counter)), None, true);
+    check_quads(&counted, "records by a count buffer", 0..3);
+    empty_columns(&counted, "records by a count buffer", 3..4);
+    assert_eq!(d, [1, 4, 1], "record 1's rows cut");
+
+    // 3. Two records, no count buffer: the same columns.
+    let (two, d) = case("two records", (2, several, None), None, true);
+    assert_eq!(two, counted);
+    assert_eq!(d, [1, 2, 1]);
+
+    // 4. A count of 0: nothing.
+    let (none, d) = case("a count of 0", (4, several, Some(zero)), None, true);
+    assert!(none.iter().all(|t| *t == [0.0; 4]), "a count of 0 draws nothing");
+    assert_eq!(d, [1, 4, 0]);
+
+    // 5. Past the span (one block, 13,793 groups): one record cut from
+    // 65,535 groups, and of two records the second cut from 4,000 to 793.
+    // Groups 0 to 3 are drawn either way, what is past the span is not
+    // written (the views end with the ring; GBV checks the bounds).
+    let (cut, d) = case("one record past the span", (1, big, None), Some(1), false);
+    assert_eq!(cut, one);
+    assert_eq!(d, [1, 1, 1], "cut and counted");
+    let (cut, d) = case("two records past the span", (2, bigs, None), Some(1), false);
+    assert_eq!(cut, one);
+    assert_eq!(d, [1, 2, 1], "the second cut and counted");
+
+    // 6. Indirect and direct draws in one list: the span filled again by
+    // each indirect one, the direct ones in the list's block.
+    let before = counts();
+    let mixed = frame(host, &t, |list| {
+        let mut s = state(heap, emulated);
+        columns(list, 0, 1);
+        assert!(s.execute_indirect(list, (KIND, STRIDE, 1), at(single), None));
+        columns(list, 1, 2);
+        s.dispatch_mesh(list, 4);
+        columns(list, 2, 4);
+        assert!(s.execute_indirect(list, (KIND, STRIDE, 4), at(several), Some(at(counter))));
+        columns(list, 0, 1);
+        assert!(s.execute_indirect(list, (KIND, STRIDE, 1), at(single), None));
+    });
+    no_errors(host, "indirect and direct draws in one list", &mut warnings);
+    let after = counts();
+    assert_eq!(after[0] - before[0], 3);
+    check_quads(&mixed, "indirect and direct draws in one list", 0..3);
+    empty_columns(&mixed, "indirect and direct draws in one list", 3..4);
+    assert_eq!(ring.free_blocks(), blocks);
+
+    // 7. No free span: dropped and counted, nothing drawn.
+    let mut held: Vec<RingUse> = Vec::new();
+    while ring.free_blocks() > 0 {
+        let mut u = RingUse::default();
+        u.take(ring, BLOCK).expect("a free block");
+        held.push(u);
+    }
+    let (before, dropped) = (meshemu::draw_counts(), counts());
+    let image = frame(host, &t, |list| {
+        assert!(!state(heap, emulated).execute_indirect(list, (KIND, STRIDE, 1), at(single), None));
+    });
+    no_errors(host, "an indirect draw with the ring full", &mut warnings);
+    assert_eq!(meshemu::draw_counts()[4] - before[4], 1, "dropped for want of room, counted");
+    assert_eq!(counts()[0], dropped[0], "not drawn");
+    assert!(image.iter().all(|t| *t == [0.0; 4]));
+    drop(held);
+    assert_eq!(ring.free_blocks(), blocks);
+
+    TEST_PIPELINE.set(None);
+    drop(title);
     eprintln!("debug layer warnings: {}", warnings.len());
     for w in warnings.iter().take(20) {
         eprintln!("  {w}");
