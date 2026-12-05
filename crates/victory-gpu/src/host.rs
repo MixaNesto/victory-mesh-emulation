@@ -1656,6 +1656,24 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atom
 /// budget emptied in all (a run late, as above).
 static BUDGET_USE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// The word of a list's budget buffer where the argument clamp of emulated
+/// indirect mesh dispatches counts the records it cut
+/// (`crate::indirect::MESH_EMU_CLAMPED`).
+///
+/// # Safety
+/// `words`: the list's mapped budget buffer, not in use by the GPU.
+unsafe fn take_clamped(words: *mut u32) {
+    const AT: usize = crate::indirect::MESH_EMU_CLAMPED as usize / 4;
+    // SAFETY: the caller's.
+    unsafe {
+        let clamped = words.add(AT).read_volatile();
+        if clamped > 0 {
+            crate::meshemu::count(crate::meshemu::Draws::Clamped(u64::from(clamped)));
+            words.add(AT).write_volatile(0);
+        }
+    }
+}
+
 /// Records that cost an eighth of a list's budget or more since the last
 /// frame line, by (kind, pipeline tag) of the last one a list saw: how many
 /// its lists had, and that record (kind, tag, the three words asked, cost).
@@ -5288,8 +5306,10 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
-        // Likewise its block of the slot ring.
+        // Likewise its block and span of the slot ring.
         self.mesh_ring.lock().unwrap_or_else(|e| e.into_inner()).give_back();
+        // And what the clamp of its emulated indirect mesh dispatches cut.
+        self.take_mesh_clamped();
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -5875,10 +5895,21 @@ impl HostList {
                 for k in 0..15 {
                     words.add(k).write_volatile(0);
                 }
+                take_clamped(words);
             })));
         }
         // SAFETY: a live buffer.
         Some(unsafe { buffer.GetGPUVirtualAddress() })
+    }
+
+    /// The records the argument clamp of emulated indirect mesh dispatches
+    /// cut in the list's last run (a word of its budget buffer), counted
+    /// and zeroed. Called once the list has run (its reset).
+    fn take_mesh_clamped(&self) {
+        if let Some(Some((_, data))) = self.budget.get() {
+            // SAFETY: the list's own mapped words; it is not executing.
+            unsafe { take_clamped(*data as *mut u32) };
+        }
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
@@ -5950,6 +5981,14 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take(ring, bytes)
+    }
+
+    /// The list's span of the mesh emulation's slot ring for an indirect
+    /// mesh dispatch: its byte offset in the ring and its bytes
+    /// ([`crate::meshemu::RingUse::span`]). `None` if no run of blocks that
+    /// long is free.
+    pub(crate) fn mesh_span(&self, ring: &crate::meshemu::Ring) -> Option<(u64, u64)> {
+        self.mesh_ring.lock().unwrap_or_else(|e| e.into_inner()).span(ring)
     }
 
     /// Keeps `object` alive until the list is reset.

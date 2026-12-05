@@ -1989,11 +1989,7 @@ impl State {
             count(Draws::DroppedOther);
             return false;
         };
-        let views = (self.heaps[0] != 0)
-            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
-            .flatten()
-            .and_then(|heap| Some((heap, heap.mesh_ring_views()?)));
-        let Some((heap, first)) = views else {
+        let Some((uav, srv)) = self.ring_views() else {
             once!("mesh emulation: a mesh draw with no view heap to hold the slot ring's views is dropped");
             count(Draws::DroppedOther);
             return false;
@@ -2034,7 +2030,6 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("mesh {x} (emulated)"), false));
         let l = &list.list;
-        let (uav, srv) = (heap.gpu_handle(first), heap.gpu_handle(first + 1));
         let stride = u64::from(emu.vertex_dwords) * 4;
         let (mut start, mut parts) = (0u32, 0u64);
         while start < x {
@@ -2091,6 +2086,203 @@ impl State {
         count(Draws::Drawn {
             parts,
             groups: u64::from(x),
+        });
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// The slot ring's views (UAV, SRV) in the bound view heap.
+    fn ring_views(&self) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let heap = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()?;
+        let first = heap.mesh_ring_views()?;
+        Some((heap.gpu_handle(first), heap.gpu_handle(first + 1)))
+    }
+
+    /// An indirect mesh dispatch through the mesh emulation: up to `max`
+    /// records `stride` bytes apart in `args` at title address `arguments`,
+    /// as many as the count in `counter` says if there is one. The CPU
+    /// does not know their group counts, so the dispatch cannot be cut
+    /// into parts: the list's span of the slot ring
+    /// (`VICTORY_MESH_EMU_INDIRECT_MB`) holds `cap` groups, and
+    ///
+    /// 1. the argument clamp (`crate::indirect::bound_mesh_emu`) gives the
+    ///    records the span's groups in order, cut to the span (and to what
+    ///    a mesh record may run, and the list's budget; each cut record
+    ///    counted), and writes the compute form's dispatches and the draws
+    ///    of their slots: scratch COMMON → UNORDERED_ACCESS →
+    ///    INDIRECT_ARGUMENT;
+    /// 2. the compute form, its constants the span's bases, `max_groups`
+    ///    `cap` and `group_base` 0, runs them: ring COMMON →
+    ///    UNORDERED_ACCESS, ExecuteIndirect. One record without a count
+    ///    buffer is a plain dispatch (no root argument in the signature);
+    ///    more set each one's slot bases (`EmuPart::dispatches`: the
+    ///    program sees its own group numbers from 0, as natively, so the
+    ///    slots move, not `group_base`), with the clamp's count of active
+    ///    records as the count buffer;
+    /// 3. ring UNORDERED_ACCESS → NON_PIXEL_SHADER_RESOURCE | INDEX_BUFFER;
+    ///    the draw pipeline draws them: ExecuteIndirect of indexed draws,
+    ///    each from its first group's indices. Those name its slots from
+    ///    its own base, so more than one record also set the vertex
+    ///    shader's slot base (`EmuPart::draws`): a base vertex would not
+    ///    do, as D3D's `SV_VertexID` does not count it;
+    /// 4. ring back to COMMON, scratch INDIRECT_ARGUMENT → COMMON, and the
+    ///    cache forgotten ([`State::after_emulated`]).
+    ///
+    /// The records run in order, dispatches first and then draws: native
+    /// indirect records have no barrier between them either. False if the
+    /// dispatch is dropped (counted): no ring, views, clamp or signature,
+    /// or no free span.
+    fn emulated_indirect(
+        &mut self,
+        list: &HostList,
+        (stride, max): (u32, u32),
+        (args, arguments): (&std::sync::Arc<crate::shadow::Shadow>, u64),
+        counter: Option<(&std::sync::Arc<crate::shadow::Shadow>, u64)>,
+    ) -> bool {
+        use crate::indirect::{MESH_EMU_DISPATCHES, mesh_emu_draws};
+        use crate::meshemu::{Draws, count};
+        use victory_shader::emit::{
+            EMU_CONSTANTS, EMU_GROUP_BASE, EMU_INDEX_BASE, EMU_MAX_GROUPS, EMU_VERTEX_BASE, EMU_VS_CONSTANTS,
+        };
+        list.end_mesh_batch();
+        self.window = None;
+        if max == 0 {
+            return true;
+        }
+        let Some(ring) = crate::meshemu::ring() else {
+            once!("mesh emulation: the host refused the slot ring; emulated mesh draws are dropped");
+            count(Draws::DroppedOther);
+            return false;
+        };
+        let Some((uav, srv)) = self.ring_views() else {
+            once!("mesh emulation: a mesh draw with no view heap to hold the slot ring's views is dropped");
+            count(Draws::DroppedOther);
+            return false;
+        };
+        let Some(p) = host_pipeline_of(self.pipeline) else {
+            return false;
+        };
+        let Some(e) = p.emu.as_deref() else {
+            return false;
+        };
+        let emu = &e.emu;
+        let single = max == 1 && counter.is_none();
+        // One record: a plain dispatch of the clamp's (x, 1, 1) and a plain
+        // indexed draw; more: the pipeline's signatures that set each one's
+        // slot bases.
+        let signatures = if single {
+            host_signature(2, 12).zip(host_signature(1, 20))
+        } else {
+            e.dispatches().zip(e.draws(&p.root))
+        };
+        let Some((dispatches, draws)) = signatures else {
+            once!("mesh emulation: no command signature for indirect mesh dispatches; they are dropped");
+            count(Draws::DroppedOther);
+            return false;
+        };
+        // The span: vertex slots, then triangle slots, each on 256 bytes.
+        const ALIGN: u64 = 256;
+        let per_group = emu.vertex_bytes(1) + emu.index_bytes(1);
+        let Some((at, bytes)) = list.mesh_span(ring) else {
+            once!("mesh emulation: no free span of the slot ring for a list's indirect mesh dispatches (VICTORY_MESH_EMU_MB, VICTORY_MESH_EMU_INDIRECT_MB); they are dropped");
+            count(Draws::DroppedFull);
+            return false;
+        };
+        let cap = ((bytes - 2 * ALIGN) / per_group.max(1)).min(u64::from(u32::MAX)) as u32;
+        if cap == 0 {
+            once!(per_group, "mesh emulation: a group's slots are larger than the indirect span; its indirect draws are dropped");
+            count(Draws::DroppedFull);
+            return false;
+        }
+        let vertices = at;
+        let indices = at + emu.vertex_bytes(cap).next_multiple_of(ALIGN);
+        debug_assert!(indices + emu.index_bytes(cap) <= at + bytes);
+        args.refresh(list, arguments, u64::from(stride) * u64::from(max));
+        if let Some((s, at)) = counter {
+            s.refresh(list, at, 4);
+        }
+        let span = crate::indirect::EmuSpan {
+            cap,
+            indices: emu.primitives * 3,
+            vertex_bytes: emu.vertex_bytes(1) as u32,
+            vertex_base: vertices as u32,
+            index_base: indices as u32,
+        };
+        let Some(bounded) = crate::indirect::bound_mesh_emu(
+            list,
+            (&args.buffer, args.offset(arguments)),
+            counter.map(|(s, at)| (&s.buffer, s.offset(at))),
+            (stride, max),
+            &span,
+        ) else {
+            once!("mesh emulation: indirect mesh records not bounded (no clamp, or not 4-byte aligned); dropped");
+            count(Draws::DroppedOther);
+            return false;
+        };
+        // The clamp set its own compute pipeline and root signature.
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        if !self.prepare_for(list, false, true) {
+            crate::indirect::done(list, &bounded);
+            self.after_emulated(list);
+            return false;
+        }
+        std::mem::swap(&mut self.compute, &mut self.graphics);
+        let bound = self.bind(list, &e.cs, true);
+        std::mem::swap(&mut self.compute, &mut self.graphics);
+        if !bound {
+            crate::indirect::done(list, &bounded);
+            self.after_emulated(list);
+            return false;
+        }
+        list.keep(&e.cs.pso);
+        list.keep(&e.cs.root);
+        list.keep(&dispatches);
+        list.keep(&draws);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("indirect mesh max {max} (emulated)"), false));
+        let mut constants = [0u32; EMU_CONSTANTS as usize];
+        constants[EMU_VERTEX_BASE as usize] = vertices as u32;
+        constants[EMU_INDEX_BASE as usize] = indices as u32;
+        constants[EMU_MAX_GROUPS as usize] = cap;
+        constants[EMU_GROUP_BASE as usize] = 0;
+        let ib = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: ring.gpu + indices,
+            SizeInBytes: emu.index_bytes(cap) as u32,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+        };
+        let barrier = |before, after| crate::host::transition(&ring.buffer, before, after);
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        let (records, count_buffer) = if single { (1, None) } else { (max, Some(&bounded)) };
+        let l = &list.list;
+        // SAFETY: an open list with both root signatures, the heaps and the
+        // draw's targets set; the clamp's output (in INDIRECT_ARGUMENT)
+        // holds `records` dispatches and draws and the active count at 0;
+        // the ring lives as long as the process and its views cover only it.
+        unsafe {
+            l.SetPipelineState(&e.cs.pso);
+            l.SetComputeRoot32BitConstants(e.cs_param, EMU_CONSTANTS, constants.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(e.cs_param + 1, uav);
+            l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            // A plain dispatch reads (x, 1, 1) after the record's two bases,
+            // a plain draw its draw after its vertex slot base.
+            let (dispatch, draw) = if single { (8, 4) } else { (0, 0) };
+            l.ExecuteIndirect(&dispatches, records, &bounded, MESH_EMU_DISPATCHES + dispatch, count_buffer, 0);
+            l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read)]);
+            l.SetPipelineState(&p.pso);
+            l.SetGraphicsRoot32BitConstants(e.vs_param, EMU_VS_CONSTANTS, (&raw const constants[0]).cast(), 0);
+            l.SetGraphicsRootDescriptorTable(e.vs_param + 1, srv);
+            l.IASetIndexBuffer(Some(&ib));
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            l.ExecuteIndirect(&draws, records, &bounded, mesh_emu_draws(max) + draw, count_buffer, 0);
+            l.ResourceBarrier(&[barrier(read, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        crate::indirect::done(list, &bounded);
+        self.after_emulated(list);
+        count(Draws::Indirect {
+            records: u64::from(max),
         });
         DRAWN.fetch_add(1, Ordering::Relaxed);
         true
@@ -2595,11 +2787,6 @@ impl State {
         if made_rects {
             once!("indirect rectangles without vertex inputs drawn as their first triangle");
         }
-        if kind == MESH && p.emu.is_some() {
-            crate::meshemu::count(crate::meshemu::Draws::DroppedOther);
-            why("mesh emulation: indirect mesh dispatches are not emulated yet (Phase 3)");
-            return false;
-        }
         let matches_kind = match kind {
             DRAW | INDEXED => {
                 (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
@@ -2630,6 +2817,26 @@ impl State {
             },
             None => None,
         };
+        // Through the mesh emulation: before the host's mesh signature,
+        // which a host without mesh shaders refuses.
+        if kind == MESH && p.emu.is_some() {
+            if mesh_test() == 1 || !mesh_kept(self.pipeline) {
+                why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
+                return false;
+            }
+            self.mesh_scissor(list, true);
+            let ran = self.emulated_indirect(
+                list,
+                (stride, max),
+                (&args, arguments),
+                counter.as_ref().map(|(s, at)| (s, *at)),
+            );
+            self.mesh_scissor(list, false);
+            if !ran {
+                why("mesh emulation: dropped (counted in the mesh emulation line)");
+            }
+            return ran;
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

@@ -550,6 +550,82 @@ pub(crate) struct EmuPart {
     /// Root signature dwords used: compute pass, draw.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) dwords: [u32; 2],
+    /// The command signatures of its indirect dispatches of more than one
+    /// record ([`EmuPart::dispatches`], [`EmuPart::draws`]), made once.
+    signatures: [std::sync::OnceLock<Option<ID3D12CommandSignature>>; 2],
+}
+
+impl EmuPart {
+    /// The command signature of the compute form's dispatches of an
+    /// indirect mesh dispatch of more than one record: each record sets
+    /// its slots' bases (`EMU_VERTEX_BASE` and `EMU_INDEX_BASE` of the
+    /// constants at `cs_param`), then dispatches (`crate::indirect::MESH_EMU_DISPATCH_BYTES` a
+    /// record). It sets a root argument, so it is made for `cs`'s root
+    /// signature, which must be bound when it executes.
+    pub(crate) fn dispatches(&self) -> Option<ID3D12CommandSignature> {
+        self.signatures[0]
+            .get_or_init(|| {
+                let set = (self.cs_param, victory_shader::emit::EMU_VERTEX_BASE, 2);
+                let bytes = crate::indirect::MESH_EMU_DISPATCH_BYTES;
+                emu_signature(set, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, bytes, &self.cs.root)
+            })
+            .clone()
+    }
+
+    /// The command signature of the draws of an indirect mesh dispatch of
+    /// more than one record: each record sets the vertex shader's slot
+    /// base (`EMU_VERTEX_BASE`, the constant at `vs_param`), then draws
+    /// indexed (`crate::indirect::MESH_EMU_DRAW_BYTES` a record). For
+    /// `root`, the draw pipeline's root signature (always the same one).
+    pub(crate) fn draws(&self, root: &ID3D12RootSignature) -> Option<ID3D12CommandSignature> {
+        self.signatures[1]
+            .get_or_init(|| {
+                let set = (self.vs_param, victory_shader::emit::EMU_VERTEX_BASE, 1);
+                let bytes = crate::indirect::MESH_EMU_DRAW_BYTES;
+                emu_signature(set, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, bytes, root)
+            })
+            .clone()
+    }
+}
+
+/// A command signature that sets `count` root constants at `dword` of
+/// parameter `param` of `root`, then runs `what`; `bytes` a record.
+fn emu_signature(
+    (param, dword, count): (u32, u32, u32),
+    what: D3D12_INDIRECT_ARGUMENT_TYPE,
+    bytes: u32,
+    root: &ID3D12RootSignature,
+) -> Option<ID3D12CommandSignature> {
+    let arguments = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: param,
+                    DestOffsetIn32BitValues: dword,
+                    Num32BitValuesToSet: count,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: what,
+            ..Default::default()
+        },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: bytes,
+        NumArgumentDescs: arguments.len() as u32,
+        pArgumentDescs: arguments.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description of live arguments, for a live root signature.
+    let made = unsafe { host()?.device.CreateCommandSignature(&desc, root, &mut signature) };
+    if let Err(error) = made {
+        tracing::warn!(%error, ?what, "mesh emulation: no command signature for indirect mesh dispatches of several records");
+        return None;
+    }
+    signature
 }
 
 pub(crate) struct HostPipeline {
@@ -1072,6 +1148,7 @@ impl HostPipeline {
                 cs_param,
                 vs_param,
                 dwords: [cs_dwords, draw_dwords],
+                signatures: [std::sync::OnceLock::new(), std::sync::OnceLock::new()],
             })),
         })
     }
