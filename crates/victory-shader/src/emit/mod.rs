@@ -89,6 +89,9 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+mod mesh_emu;
+#[cfg(all(test, windows))]
+mod mesh_emu_tests;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -111,9 +114,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_max_wave, last_waves, set_host_max_wave};
+pub use mesh_emu::{
+    EMU_CONSTANTS, EMU_GROUP_BASE, EMU_INDEX_BASE, EMU_MAX_GROUPS, EMU_VERTEX_BASE, MeshEmu,
+    mesh_emu_vs, translate_mesh_emulated, with_mesh_emulation,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MESH_EMU_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     set_view_heap_limit, view_heap_limit,
 };
@@ -239,6 +246,20 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// A mesh program translated in its compute form
+    /// ([`translate_mesh_emulated`]): what it writes, for the host's slot
+    /// buffer, its draw and [`mesh_emu_vs`]. `dxil` is then `cs_6_6`.
+    pub mesh_emu: Option<MeshEmu>,
+}
+
+/// `SFI0` feature bits ([`HostShader::features`]) the host may lack.
+pub mod feature {
+    /// `SV_Barycentrics` (a pixel shader reading them).
+    pub const BARYCENTRICS: u64 = 0x2_0000;
+    /// 64-bit atomics on typed resources.
+    pub const ATOMIC_TYPED64: u64 = 0x40_0000;
+    /// 64-bit atomics on descriptor-heap resources.
+    pub const ATOMIC_HEAP64: u64 = 0x1000_0000;
 }
 
 impl HostShader {
@@ -252,6 +273,27 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+
+    /// The container's `SFI0` feature bits (see [`feature`]); 0 without
+    /// the part.
+    pub fn features(&self) -> u64 {
+        let Ok(c) = Container::parse(&self.dxil) else {
+            return 0;
+        };
+        c.part(FourCC(*b"SFI0"))
+            .and_then(|p| p.data.get(..8))
+            .map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+    }
+
+    /// Whether the container declares per-primitive outputs (a non-empty
+    /// `PSG1`: a mesh shader's).
+    pub fn has_primitive_outputs(&self) -> bool {
+        let Ok(c) = Container::parse(&self.dxil) else {
+            return false;
+        };
+        c.part(FourCC::PSG1)
+            .is_some_and(|p| crate::dxbc::u32_at(p.data, 0).is_ok_and(|n| n > 0))
     }
 }
 
@@ -635,6 +677,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        mesh_emu: mesh_emu::emulating(),
     })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -658,6 +701,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        mesh_emu: l.mesh_emu,
     };
     Ok((shader, wave_size))
 }
@@ -1033,6 +1077,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            mesh_emu: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1045,6 +1090,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                mesh_emu: None,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -1313,6 +1359,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            mesh_emu: false,
         })
         .unwrap();
         let mut dxil = l.dxil;
@@ -1334,6 +1381,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                mesh_emu: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [

@@ -63,6 +63,9 @@ pub(crate) struct Shader {
     container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A mesh shader's compute form (mesh emulation, `crate::meshemu`).
+    #[cfg(windows)]
+    emulated: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -113,6 +116,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                emulated: OnceLock::new(),
             })
         })
         .clone()
@@ -134,6 +139,7 @@ pub fn warm(stage: &'static str, container: &[u8], compute: bool) -> (bool, Opti
         hash: full.to_hex()[..16].to_owned(),
         container: container.to_vec(),
         translated: OnceLock::new(),
+        emulated: OnceLock::new(),
     });
     let translated = shader.translated().is_some();
     let made = (translated && compute).then(|| make::warm(vec![shader])).flatten();
@@ -173,6 +179,9 @@ impl Shader {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
+                if let Ok(t) = &done {
+                    crate::meshemu::translated(&t.host);
+                }
                 match &done {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
@@ -189,6 +198,35 @@ impl Shader {
                     ),
                 }
                 done.ok()
+            })
+            .as_ref()
+    }
+}
+
+#[cfg(windows)]
+impl Shader {
+    /// A mesh shader's compute form (mesh emulation), made on first use and
+    /// counted (`crate::meshemu`); `None` for other stages and for a mesh
+    /// program the compute form refuses (per-primitive outputs).
+    pub(crate) fn emulated(&self) -> Option<&Translated> {
+        self.emulated
+            .get_or_init(|| {
+                if self.stage != "mesh" {
+                    return None;
+                }
+                let host = crate::shader_cache::host_mesh_emulated(&self.container);
+                crate::meshemu::emulated(&self.hash, &host);
+                let host = host.ok()?;
+                // The resources its code reads are the mesh form's.
+                let (used, stores) = self
+                    .translated()
+                    .map_or((Vec::new(), true), |t| (t.used.clone(), t.stores));
+                tracing::info!(
+                    hash = %self.hash,
+                    emu = ?host.mesh_emu.as_ref().map(|e| (e.threads, e.vertices, e.primitives, e.vertex_dwords)),
+                    "mesh shader translated in its compute form"
+                );
+                Some(Translated { host, used, stores })
             })
             .as_ref()
     }

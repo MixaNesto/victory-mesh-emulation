@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, MeshEmu, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -99,6 +99,28 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, build(), container, translate),
+        None => translate(container),
+    }
+}
+
+/// The compute form of the mesh program of a console container (mesh
+/// emulation), from the cache when there is one: its entries are keyed
+/// apart from the mesh form's.
+pub(crate) fn host_mesh_emulated(container: &[u8]) -> Result<HostShader, String> {
+    let translate =
+        |c: &[u8]| victory_shader::emit::translate_mesh_emulated(c).map_err(|e| e.to_string());
+    match CACHE.get() {
+        Some(cache) => {
+            static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+            let build = BUILD.get_or_init(|| {
+                *blake3::Hasher::new()
+                    .update(build())
+                    .update(b"mesh emulation: the compute form")
+                    .finalize()
+                    .as_bytes()
+            });
+            cached(cache, build, container, translate)
+        }
         None => translate(container),
     }
 }
@@ -248,6 +270,17 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    match &s.mesh_emu {
+        None => word(&mut out, 0),
+        Some(e) => {
+            word(&mut out, 1);
+            for v in [e.threads, e.vertices, e.primitives, e.vertex_dwords] {
+                word(&mut out, v);
+            }
+            word(&mut out, e.outputs.len() as u32);
+            out.extend(&e.outputs);
+        }
+    }
     out
 }
 
@@ -316,6 +349,17 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mesh_emu = match r.word()? {
+        0 => None,
+        1 => Some(MeshEmu {
+            threads: r.word()?,
+            vertices: r.word()?,
+            primitives: r.word()?,
+            vertex_dwords: r.word()?,
+            outputs: r.list()?,
+        }),
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -326,6 +370,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        mesh_emu,
     })
 }
 
@@ -360,6 +405,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            mesh_emu: None,
         }
     }
 
@@ -415,5 +461,20 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+        // A compute form (mesh emulation) with what it writes.
+        let emulated = HostShader {
+            stage: HwStage::Ms,
+            mesh_emu: Some(MeshEmu {
+                threads: 128,
+                vertices: 64,
+                primitives: 126,
+                vertex_dwords: 12,
+                outputs: b"OSG1 bytes".to_vec(),
+            }),
+            ..shader()
+        };
+        let bytes = encode(&emulated);
+        assert_eq!(decode(&bytes), Some(emulated));
+        assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
     }
 }

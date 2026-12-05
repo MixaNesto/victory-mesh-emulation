@@ -374,8 +374,28 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        if let Some(ms) = mesh {
+            let native = host()?.mesh_shaders();
+            // Mesh emulation, Phase 0: the compute form is made and counted;
+            // drawing it is Phase 2-3.
+            if crate::meshemu::wanted(native) {
+                let made = ms.emulated().is_some();
+                if !native {
+                    return refuse(
+                        if made {
+                            "the host GPU has no mesh shaders; mesh emulation made the compute form,                              but its draw path is not in yet (Phase 2)"
+                        } else {
+                            "the host GPU has no mesh shaders, and the mesh shader has no compute form"
+                        },
+                        shaders,
+                    );
+                }
+            } else if !native {
+                return refuse(
+                    "the host GPU has no mesh shaders (or no shader model 6.6); VICTORY_MESH_EMULATION=auto                      makes their compute forms",
+                    shaders,
+                );
+            }
         }
         for (s, _) in &stages {
             s.translated()?;
