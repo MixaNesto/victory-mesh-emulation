@@ -214,14 +214,15 @@ impl Host {
                 | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
             OffsetInDescriptorsFromTableStart: 0,
         });
-        if let (Some((_, vis)), Some(range)) = (emu, &range) {
+        if let (Some((uav, vis)), Some(range)) = (emu, &range) {
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: super::MESH_EMU_SPACE,
-                        Num32BitValues: super::EMU_CONSTANTS,
+                        // The vertex shader reads the first only.
+                        Num32BitValues: if uav { super::EMU_CONSTANTS } else { super::EMU_VS_CONSTANTS },
                     },
                 },
                 ShaderVisibility: vis,
@@ -1073,7 +1074,7 @@ impl Host {
             list.SetGraphicsRootSignature(root);
             if let (Some(e), Some((_, vertex_base, index_base, srv))) = (emu, &emu_draw) {
                 let constants = [*vertex_base as u32, *index_base as u32, e.max_groups, 0];
-                list.SetGraphicsRoot32BitConstants(e.gfx_param, 4, constants.as_ptr().cast(), 0);
+                list.SetGraphicsRoot32BitConstants(e.gfx_param, super::EMU_VS_CONSTANTS, constants.as_ptr().cast(), 0);
                 list.SetGraphicsRootDescriptorTable(e.gfx_param + 1, *srv);
             }
             for (param, arg) in d.roots.iter().filter(|r| emu.is_none() || r.0 != 0) {

@@ -268,6 +268,23 @@ fn mesh_test() -> u8 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the host pipeline this thread's draws find, whatever their
+    /// title pipeline.
+    static TEST_PIPELINE: std::cell::Cell<Option<&'static HostPipeline>> = const { std::cell::Cell::new(None) };
+}
+
+/// The host pipeline of title pipeline `pipeline` (in tests, the one set
+/// for the thread, if any).
+fn host_pipeline_of<'a>(pipeline: usize) -> Option<&'a HostPipeline> {
+    #[cfg(test)]
+    if let Some(p) = TEST_PIPELINE.get() {
+        return Some(p);
+    }
+    crate::pipeline::host_pipeline(pipeline as This)
+}
+
 /// `VICTORY_MESH_TEST=keep:<hex digits>[:<hex digits>]`: only the mesh
 /// draws whose mesh shader's hash ends in one of the first digits (and
 /// whose digit before it is one of the second, if given) are issued: a
@@ -802,7 +819,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = host_pipeline_of(self.pipeline) else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -1762,7 +1779,7 @@ impl State {
             }
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = host_pipeline_of(self.pipeline) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
@@ -1818,7 +1835,7 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn op_text(&self, kind: String, compute: bool) -> String {
         use std::fmt::Write;
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = host_pipeline_of(self.pipeline) else {
             return kind;
         };
         let mut text = format!("{kind} {}", p.name);
@@ -1898,10 +1915,17 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        let emulated = host_pipeline_of(self.pipeline).is_some_and(|p| p.emu.is_some());
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
-            && self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
+            && if emulated {
+                self.mesh_scissor(list, true);
+                let ran = self.emulated_mesh(list, x);
+                self.mesh_scissor(list, false);
+                ran
+            } else {
+                self.prepare_for(list, false, true)
+                    && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -1913,11 +1937,177 @@ impl State {
                     true
                 }
                 Err(_) => false,
+            }
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+
+    /// A mesh dispatch of `x` groups through the mesh emulation
+    /// (`crate::meshemu`; the pipeline's `emu`): per part of at most as
+    /// many groups as one block of the slot ring holds,
+    ///
+    /// 1. the compute form, bound to the compute root signature with the
+    ///    title's graphics roots (which the mesh shader reads), writes the
+    ///    part's vertex and triangle slots: ring COMMON → UNORDERED_ACCESS,
+    ///    Dispatch;
+    /// 2. ring UNORDERED_ACCESS → NON_PIXEL_SHADER_RESOURCE | INDEX_BUFFER;
+    /// 3. the draw (`mesh_emu_vs` and the pixel shader, bound as the mesh
+    ///    pipeline was: graphics root, pixel stage, targets) reads them:
+    ///    IASetIndexBuffer, IASetPrimitiveTopology(TRIANGLELIST),
+    ///    DrawIndexedInstanced;
+    /// 4. ring back to COMMON: the next part, the list's next emulated draw
+    ///    (which may wrap to the start of the list's block) and any list
+    ///    after this one in the same submission find it there, and this
+    ///    barrier is what waits for the draw's reads before the next write.
+    ///
+    /// Group `g`'s slots are at `g` past the constants' bases, which each
+    /// part sets back by its first group (32-bit wrapping, as the shaders
+    /// compute the addresses): the compute form sees the title's group
+    /// numbers, and the indices it writes (global, `g` times the vertex
+    /// slots plus the vertex) land in the part's place in the block.
+    ///
+    /// Afterwards the host list's pipeline, root signatures and topology
+    /// are not what the cache says ([`State::after_emulated`]). False if
+    /// the draw is dropped (counted): no ring, no view heap for the ring's
+    /// views, a group larger than a block, or no free block for the list.
+    /// A list's block, once taken, serves every part, so a draw is drawn
+    /// whole or not at all.
+    fn emulated_mesh(&mut self, list: &HostList, x: u32) -> bool {
+        use crate::meshemu::{BLOCK, Draws, count};
+        use victory_shader::emit::{
+            EMU_CONSTANTS, EMU_GROUP_BASE, EMU_INDEX_BASE, EMU_MAX_GROUPS, EMU_VERTEX_BASE, EMU_VS_CONSTANTS,
+        };
+        if x == 0 {
+            return true;
+        }
+        let Some(ring) = crate::meshemu::ring() else {
+            once!("mesh emulation: the host refused the slot ring; emulated mesh draws are dropped");
+            count(Draws::DroppedOther);
+            return false;
+        };
+        let views = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()
+            .and_then(|heap| Some((heap, heap.mesh_ring_views()?)));
+        let Some((heap, first)) = views else {
+            once!("mesh emulation: a mesh draw with no view heap to hold the slot ring's views is dropped");
+            count(Draws::DroppedOther);
+            return false;
+        };
+        let Some(p) = host_pipeline_of(self.pipeline) else {
+            return false;
+        };
+        let Some(e) = p.emu.as_deref() else {
+            return false;
+        };
+        let emu = &e.emu;
+        // Room for the vertex and the triangle slots of a part, each
+        // starting on 256 bytes.
+        const ALIGN: u64 = 256;
+        let per_group = emu.vertex_bytes(1) + emu.index_bytes(1);
+        let most = ((BLOCK - 2 * ALIGN) / per_group.max(1)).min(u64::from(u16::MAX)) as u32;
+        if most == 0 {
+            once!(per_group, "mesh emulation: a group's slots are larger than a ring block; its draws are dropped");
+            count(Draws::DroppedFull);
+            return false;
+        }
+        // The draw's bindings, as for a mesh draw: graphics root signature,
+        // pixel stage, targets.
+        if !self.prepare_for(list, false, true) {
+            return false;
+        }
+        // The compute pass's: the mesh shader's title bindings are the
+        // title's graphics roots.
+        std::mem::swap(&mut self.compute, &mut self.graphics);
+        let bound = self.bind(list, &e.cs, true);
+        std::mem::swap(&mut self.compute, &mut self.graphics);
+        if !bound {
+            self.after_emulated(list);
+            return false;
+        }
+        list.keep(&e.cs.pso);
+        list.keep(&e.cs.root);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("mesh {x} (emulated)"), false));
+        let l = &list.list;
+        let (uav, srv) = (heap.gpu_handle(first), heap.gpu_handle(first + 1));
+        let stride = u64::from(emu.vertex_dwords) * 4;
+        let (mut start, mut parts) = (0u32, 0u64);
+        while start < x {
+            let n = (x - start).min(most);
+            let vertex_bytes = emu.vertex_bytes(n).next_multiple_of(ALIGN);
+            let index_bytes = emu.index_bytes(n);
+            let Some(at) = list.mesh_slots(ring, vertex_bytes + index_bytes.next_multiple_of(ALIGN)) else {
+                // Only a list's first part can find no block.
+                debug_assert_eq!(parts, 0);
+                once!("mesh emulation: no free block of the slot ring for a list (VICTORY_MESH_EMU_MB); its emulated mesh draws are dropped");
+                count(Draws::DroppedFull);
+                self.after_emulated(list);
+                return false;
+            };
+            let (vertices, indices) = (at, at + vertex_bytes);
+            let vertex_base = (vertices as u32)
+                .wrapping_sub((u64::from(start) * u64::from(emu.vertices) * stride) as u32);
+            let index_base = (indices as u32)
+                .wrapping_sub((u64::from(start) * u64::from(emu.primitives) * 12) as u32);
+            let mut constants = [0u32; EMU_CONSTANTS as usize];
+            constants[EMU_VERTEX_BASE as usize] = vertex_base;
+            constants[EMU_INDEX_BASE as usize] = index_base;
+            constants[EMU_MAX_GROUPS as usize] = start + n;
+            constants[EMU_GROUP_BASE as usize] = start;
+            let ib = D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: ring.gpu + indices,
+                SizeInBytes: index_bytes as u32,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+            };
+            let barrier = |before, after| crate::host::transition(&ring.buffer, before, after);
+            let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+            // SAFETY: an open list with both root signatures, the heaps and
+            // the draw's targets set; the ring lives as long as the process
+            // and the views cover only it.
+            unsafe {
+                l.SetPipelineState(&e.cs.pso);
+                l.SetComputeRoot32BitConstants(e.cs_param, EMU_CONSTANTS, constants.as_ptr().cast(), 0);
+                l.SetComputeRootDescriptorTable(e.cs_param + 1, uav);
+                l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                l.Dispatch(n, 1, 1);
+                l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read)]);
+                l.SetPipelineState(&p.pso);
+                l.SetGraphicsRoot32BitConstants(e.vs_param, EMU_VS_CONSTANTS, (&raw const vertex_base).cast(), 0);
+                l.SetGraphicsRootDescriptorTable(e.vs_param + 1, srv);
+                l.IASetIndexBuffer(Some(&ib));
+                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                l.DrawIndexedInstanced(emu.index_count(n) as u32, 1, 0, 0, 0);
+                l.ResourceBarrier(&[barrier(read, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            start += n;
+            parts += 1;
+        }
+        self.after_emulated(list);
+        count(Draws::Drawn {
+            parts,
+            groups: u64::from(x),
+        });
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// After an emulated mesh draw, what it changed on the host list behind
+    /// the cache: the pipeline (the compute pass's and the draw's) and both
+    /// root signatures are forgotten, so the next draw or dispatch sets its
+    /// own again with all its arguments (arguments are set by every bind);
+    /// the topology the title set is set again. The index buffer needs
+    /// nothing: every indexed draw sets the title's (`prepare_for`). The
+    /// heaps are unchanged (the ring's views are in the bound view heap).
+    fn after_emulated(&mut self, list: &HostList) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        if self.topology_set {
+            self.set_topology(list, self.topology);
         }
     }
 
@@ -2187,7 +2377,7 @@ impl State {
     /// builds).
     #[cfg(feature = "diagnostics")]
     fn reads(&self, compute: bool) -> Vec<String> {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = host_pipeline_of(self.pipeline) else {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
@@ -2253,13 +2443,13 @@ impl State {
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+        host_pipeline_of(self.pipeline).is_some_and(|p| p.rects)
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = host_pipeline_of(self.pipeline) else {
             return false;
         };
         let rects = u64::from(count / 3);
@@ -2385,7 +2575,7 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = host_pipeline_of(self.pipeline) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -2404,6 +2594,11 @@ impl State {
             && !p.inputs.iter().any(|e| !e.per_instance);
         if made_rects {
             once!("indirect rectangles without vertex inputs drawn as their first triangle");
+        }
+        if kind == MESH && p.emu.is_some() {
+            crate::meshemu::count(crate::meshemu::Draws::DroppedOther);
+            why("mesh emulation: indirect mesh dispatches are not emulated yet (Phase 3)");
+            return false;
         }
         let matches_kind = match kind {
             DRAW | INDEXED => {
@@ -2868,3 +3063,7 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
 }
+
+#[cfg(test)]
+#[path = "draw_mesh_emu_tests.rs"]
+mod mesh_emu_tests;

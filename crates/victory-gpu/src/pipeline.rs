@@ -232,6 +232,28 @@ impl Shader {
     }
 }
 
+/// Tests: a shader whose translation (and a mesh shader's compute form)
+/// is given, with no container.
+#[cfg(all(windows, test))]
+pub(crate) fn test_shader(
+    stage: &'static str,
+    host: victory_shader::emit::HostShader,
+    emulated: Option<victory_shader::emit::HostShader>,
+) -> Arc<Shader> {
+    let translated = |host| Translated {
+        host,
+        used: Vec::new(),
+        stores: true,
+    };
+    Arc::new(Shader {
+        stage,
+        hash: format!("test-{stage}"),
+        container: Vec::new(),
+        translated: OnceLock::from(Some(translated(host))),
+        emulated: OnceLock::from(emulated.map(translated)),
+    })
+}
+
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};

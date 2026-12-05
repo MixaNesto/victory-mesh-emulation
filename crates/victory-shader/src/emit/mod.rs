@@ -90,6 +90,8 @@ mod intersect_tests;
 pub mod host;
 mod lower;
 mod mesh_emu;
+#[doc(hidden)]
+pub mod mesh_emu_sample;
 #[cfg(all(test, windows))]
 mod mesh_emu_tests;
 mod own_bits;
@@ -115,7 +117,7 @@ pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_max_wave, last_waves, set_host_max_wave};
 pub use mesh_emu::{
-    EMU_CONSTANTS, EMU_GROUP_BASE, EMU_INDEX_BASE, EMU_MAX_GROUPS, EMU_VERTEX_BASE, MeshEmu,
+    EMU_CONSTANTS, EMU_VS_CONSTANTS, EMU_GROUP_BASE, EMU_INDEX_BASE, EMU_MAX_GROUPS, EMU_VERTEX_BASE, MeshEmu,
     mesh_emu_vs, translate_mesh_emulated, with_mesh_emulation,
 };
 pub use rect::rect_list_gs;

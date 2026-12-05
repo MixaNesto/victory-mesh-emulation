@@ -65,6 +65,10 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
+/// Tests: the debug layer's messages [`Host::log_messages`] took.
+#[cfg(test)]
+static TEST_MESSAGES: Mutex<Vec<(i32, i32, String)>> = Mutex::new(Vec::new());
+
 /// Host objects the title let go of while a submission may still use them
 /// (a texture its descriptors name, a descriptor slot's old resource), by
 /// the submission count they wait for. The title's descriptor writes and
@@ -511,19 +515,22 @@ fn create() -> windows::core::Result<Host> {
             // GPU-based validation (`VICTORY_D3D12_GBV`): out-of-range
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
-            // (directly indexed textures are not transitioned).
-            if std::env::var_os("VICTORY_D3D12_GBV").is_some()
+            // (directly indexed textures are not transitioned), unless
+            // `VICTORY_D3D12_GBV=states` (tests of resources we transition
+            // ourselves, such as the mesh emulation's slot ring).
+            if let Some(gbv) = std::env::var_os("VICTORY_D3D12_GBV")
                 && let Some(l) = &layer
             {
+                let states = gbv == "states";
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
                     d1.SetEnableGPUBasedValidation(true);
                 }
-                if let Ok(d2) = l.cast::<ID3D12Debug2>() {
+                if !states && let Ok(d2) = l.cast::<ID3D12Debug2>() {
                     d2.SetGPUBasedValidationFlags(
                         D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING,
                     );
                 }
-                tracing::info!("GPU-based validation on");
+                tracing::info!(states, "GPU-based validation on");
             }
         }
         // Diagnostics: device-removed data (the command that faulted, the
@@ -799,6 +806,11 @@ pub(crate) struct HostList {
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// Mesh arguments being clamped together in this recording.
     mesh_batch: Mutex<Option<crate::indirect::MeshBatch>>,
+    /// Its block of the mesh emulation's slot ring ([`crate::meshemu`]):
+    /// taken with its first emulated mesh draw, given back when every
+    /// submission of the list has run ([`HostList::reset`]) or it is
+    /// dropped, as its scratch chunks are.
+    mesh_ring: Mutex<crate::meshemu::RingUse>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -3524,6 +3536,7 @@ impl Host {
                 budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 mesh_batch: Mutex::default(),
+                mesh_ring: Mutex::default(),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -5062,6 +5075,11 @@ impl Host {
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
                     tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
+                    #[cfg(test)]
+                    TEST_MESSAGES
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((m.Severity.0, m.ID.0, text.to_owned()));
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }
@@ -5070,6 +5088,17 @@ impl Host {
             queue.ClearStoredMessages();
         }
         first_error
+    }
+
+    /// Tests: every message the debug layer (and GPU-based validation)
+    /// stored since the last call, as (severity, id, text), including the
+    /// ones [`Host::log_messages`] took (every submission does); `None`
+    /// without the debug layer.
+    #[cfg(test)]
+    pub(crate) fn take_messages(&self) -> Option<Vec<(i32, i32, String)>> {
+        self.messages.as_ref()?;
+        self.log_messages();
+        Some(std::mem::take(&mut *TEST_MESSAGES.lock().unwrap_or_else(|e| e.into_inner())))
     }
 
     /// A host render target view of `resource`, valid until it is recorded.
@@ -5259,6 +5288,8 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        // Likewise its block of the slot ring.
+        self.mesh_ring.lock().unwrap_or_else(|e| e.into_inner()).give_back();
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -5908,6 +5939,17 @@ impl HostList {
         {
             batch.finish(self);
         }
+    }
+
+    /// `bytes` (a multiple of 256, at most [`crate::meshemu::BLOCK`]) of
+    /// the list's block of the mesh emulation's slot ring, for one part of
+    /// an emulated mesh draw: their byte offset in the ring. `None` if no
+    /// block is free for the list ([`crate::meshemu::RingUse::take`]).
+    pub(crate) fn mesh_slots(&self, ring: &crate::meshemu::Ring, bytes: u64) -> Option<u64> {
+        self.mesh_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(ring, bytes)
     }
 
     /// Keeps `object` alive until the list is reset.

@@ -49,6 +49,10 @@ pub(crate) struct HostHeap {
     /// 45), under the lock all of them need. (A free run that lies across
     /// the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
+    /// View heaps: the first of the two dynamic slots that hold the mesh
+    /// emulation's views of its slot ring ([`HostHeap::mesh_ring_views`]),
+    /// made on first use and never given back.
+    mesh_ring: std::sync::OnceLock<u32>,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -699,6 +703,7 @@ impl HostHeap {
             next: Mutex::new((0, taken)),
             free: std::sync::atomic::AtomicU32::new(DYNAMIC - 1),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            mesh_ring: std::sync::OnceLock::new(),
             strides,
             buffers: Mutex::default(),
             changed: Mutex::default(),
@@ -1420,6 +1425,31 @@ impl HostHeap {
                 self.cpu(index),
             )
         };
+    }
+
+    /// The mesh emulation's views of all of its slot ring in this heap
+    /// (view heaps): a raw UAV at the slot returned, for the compute forms
+    /// that write slots, and a raw SRV after it, for the vertex shader
+    /// that reads them. Made once, in two dynamic slots taken for good
+    /// (the ring lives as long as the process; a list's draws use only the
+    /// list's block of it, `crate::meshemu`), so a draw needs no slots of
+    /// its own for them. `None` in sampler heaps, without the ring, or
+    /// with no two dynamic slots free now (asked again by the next draw).
+    pub(crate) fn mesh_ring_views(&self) -> Option<u32> {
+        if let Some(&first) = self.mesh_ring.get() {
+            return Some(first);
+        }
+        let ring = crate::meshemu::ring()?;
+        let first = self.dynamic(2)?;
+        self.raw_uav_at(first, &ring.buffer, 0, ring.bytes);
+        self.raw_at(first + 1, &ring.buffer, 0, ring.bytes);
+        if self.mesh_ring.set(first).is_err() {
+            // Another thread made them first: its slots serve.
+            self.release(first, 2);
+            return self.mesh_ring.get().copied();
+        }
+        tracing::debug!(first, "mesh emulation ring views");
+        Some(first)
     }
 
     /// The shader-visible handle of slot `index`.
