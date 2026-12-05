@@ -154,6 +154,8 @@ pub(crate) struct Shader {
     pub mesh_emu: bool,
     /// The [`MESH_EMU_SPACE`] constants, slot buffer UAV and SRV handles.
     emu_cbv: Option<V>,
+    /// Its size in dwords (the vertex shader reads one).
+    emu_cbv_dwords: u32,
     emu_uav: Option<V>,
     emu_srv: Option<V>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
@@ -222,6 +224,7 @@ impl Shader {
             mesh: None,
             mesh_emu: false,
             emu_cbv: None,
+            emu_cbv_dwords: super::mesh_emu::EMU_CONSTANTS,
             emu_uav: None,
             emu_srv: None,
             geometry: None,
@@ -394,10 +397,17 @@ impl Shader {
     /// The mesh emulation's root constants (`b0` in [`MESH_EMU_SPACE`],
     /// `mesh_emu::EMU_CONSTANTS` dwords).
     pub fn emu_constants(&mut self) -> V {
+        self.emu_constants_first(super::mesh_emu::EMU_CONSTANTS)
+    }
+
+    /// As [`Shader::emu_constants`], declaring only the first `dwords`
+    /// (the vertex shader's root signature then gives it just those).
+    pub fn emu_constants_first(&mut self, dwords: u32) -> V {
         if let Some(h) = self.emu_cbv {
             return h;
         }
-        let h = self.emu_handle(2, (13, super::mesh_emu::EMU_CONSTANTS * 4));
+        self.emu_cbv_dwords = dwords;
+        let h = self.emu_handle(2, (13, dwords * 4));
         self.emu_cbv = Some(h);
         h
     }
@@ -609,8 +619,8 @@ impl Shader {
                 });
             }
             if self.emu_cbv.is_some() {
-                let size = super::mesh_emu::EMU_CONSTANTS * 4;
-                let arr = self.m.array(super::mesh_emu::EMU_CONSTANTS, self.t.i32);
+                let size = self.emu_cbv_dwords * 4;
+                let arr = self.m.array(self.emu_cbv_dwords, self.t.i32);
                 let ty = self.m.named_struct("MeshEmuConstants", vec![arr]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);

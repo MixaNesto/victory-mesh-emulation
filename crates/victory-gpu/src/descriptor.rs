@@ -905,6 +905,26 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
     (record.tag == tag).then_some(record)
 }
 
+/// Tests: a shader-visible view heap (or with `samplers` a sampler heap)
+/// of `count` descriptors, as a title makes one (never released).
+#[cfg(test)]
+pub(crate) fn test_heap(samplers: bool, count: u32) -> This {
+    let desc = HeapDesc {
+        kind: if samplers { SAMPLERS } else { VIEWS_KIND },
+        count,
+        flags: SHADER_VISIBLE,
+        nodes: 0,
+    };
+    // With a null placement: the heap allocates.
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let extended = Extended(desc, Placement { address: 0, size: 0 });
+    let mut out = std::ptr::null();
+    let hr = create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut out);
+    assert_eq!(hr, crate::object::S_OK);
+    out
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_heap(
     _: This,

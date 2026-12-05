@@ -62,6 +62,8 @@ pub const EMU_MAX_GROUPS: u32 = 2;
 pub const EMU_GROUP_BASE: u32 = 3;
 /// Root constants in `b0` of [`MESH_EMU_SPACE`].
 pub const EMU_CONSTANTS: u32 = 4;
+/// The root constants [`mesh_emu_vs`] reads: [`EMU_VERTEX_BASE`] only.
+pub const EMU_VS_CONSTANTS: u32 = 1;
 
 /// What the compute form of a mesh program writes, for the host's buffers and
 /// draws and for [`mesh_emu_vs`].
@@ -176,7 +178,7 @@ pub fn mesh_emu_vs(emu: &MeshEmu) -> Result<Vec<u8>, ShaderError> {
     let undef = s.m.undef(i32t);
     let args = [s.m.i32(0), s.m.i32(0), s.m.i8(0), undef];
     let id = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
-    let constants = s.emu_constants();
+    let constants = s.emu_constants_first(EMU_VS_CONSTANTS);
     let row0 = s.m.i32(0);
     let cb = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[constants, row0]);
     let base = s.m.extract(b, cb, EMU_VERTEX_BASE);
