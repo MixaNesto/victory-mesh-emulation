@@ -2068,7 +2068,13 @@ impl State {
                 l.SetPipelineState(&e.cs.pso);
                 l.SetComputeRoot32BitConstants(e.cs_param, EMU_CONSTANTS, constants.as_ptr().cast(), 0);
                 l.SetComputeRootDescriptorTable(e.cs_param + 1, uav);
-                l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                match crate::meshemu::poison() {
+                    Some(value) => {
+                        let bytes = vertex_bytes + index_bytes.next_multiple_of(ALIGN);
+                        crate::meshemu::record_poison(list, ring, (at, bytes), value);
+                    }
+                    None => l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]),
+                }
                 l.Dispatch(n, 1, 1);
                 l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read)]);
                 l.SetPipelineState(&p.pso);
@@ -2265,7 +2271,10 @@ impl State {
             l.SetPipelineState(&e.cs.pso);
             l.SetComputeRoot32BitConstants(e.cs_param, EMU_CONSTANTS, constants.as_ptr().cast(), 0);
             l.SetComputeRootDescriptorTable(e.cs_param + 1, uav);
-            l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            match crate::meshemu::poison() {
+                Some(value) => crate::meshemu::record_poison(list, ring, (at, bytes), value),
+                None => l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]),
+            }
             // A plain dispatch reads (x, 1, 1) after the record's two bases,
             // a plain draw its draw after its vertex slot base.
             let (dispatch, draw) = if single { (8, 4) } else { (0, 0) };

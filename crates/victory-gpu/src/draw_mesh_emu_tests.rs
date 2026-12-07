@@ -637,6 +637,16 @@ fn emulated_indirect_mesh_draws_run_through_the_runtime() {
     empty_columns(&counted, "records by a count buffer", 3..4);
     assert_eq!(d, [1, 4, 1], "record 1's rows cut");
 
+    // The same two with the span cleared to NaN first
+    // (`VICTORY_MESH_EMU_POISON`): no draw reads a slot it did not write.
+    for (what, call, expected) in [
+        ("one record, span poisoned", (1, single, None), &one),
+        ("records by a count buffer, span poisoned", (4, several, Some(counter)), &counted),
+    ] {
+        let (image, _) = meshemu::with_poison(Some(meshemu::POISON), || case(what, call, None, false));
+        assert_eq!(&image, expected, "{what}");
+    }
+
     // 3. Two records, no count buffer: the same columns.
     let (two, d) = case("two records", (2, several, None), None, true);
     assert_eq!(two, counted);
@@ -699,6 +709,83 @@ fn emulated_indirect_mesh_draws_run_through_the_runtime() {
 
     TEST_PIPELINE.set(None);
     drop(title);
+    eprintln!("debug layer warnings: {}", warnings.len());
+    for w in warnings.iter().take(20) {
+        eprintln!("  {w}");
+    }
+}
+
+/// The compute form's counts from the program's allocation request
+/// (`s_sendmsg` GS_ALLOC_REQ, sent by every lane or by lane 0 alone) and
+/// its edge flags, through the runtime, the list's ring block first
+/// cleared (`VICTORY_MESH_EMU_POISON`'s clear) to dwords that read as the
+/// on-target point (1, 1, 1, 1): a triangle past the program's count, or
+/// one naming a vertex past it, would draw from that. Then the same with
+/// the NaN poison, which a correct draw never reads. No debug layer error.
+#[test]
+fn emulated_mesh_counts_come_from_the_allocation_request() {
+    use mesh_emu_sample::{Variant, mesh_of, variant};
+    let Some(host) = crate::host::host() else {
+        eprintln!("no host device; skipped");
+        return;
+    };
+    let _serial = serial();
+    let debug = host.take_messages().is_some();
+    eprintln!("host: mesh shaders {}, debug layer {debug}", host.mesh_shaders());
+    let mut warnings = Vec::new();
+    let g = test_graphics(FORMAT, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    let pipeline = |code: &[u32]| {
+        let shaders: Vec<Arc<crate::pipeline::Shader>> = vec![
+            crate::pipeline::test_shader(
+                "mesh",
+                mesh_of(code, false, false).expect("the mesh form"),
+                Some(mesh_of(code, true, false).expect("the compute form")),
+            ),
+            crate::pipeline::test_shader("pixel", mesh_emu_sample::pixel(), None),
+        ];
+        leak(meshemu::with_mode(Mode::Force, || HostPipeline::new(&shaders, Some(&g))).expect("the emulated pipeline"))
+    };
+    let heap = [
+        crate::descriptor::test_heap(false, 64),
+        crate::descriptor::test_heap(true, 16),
+    ];
+    let t = target(host);
+    let draw = |p: &'static HostPipeline, poison: Option<u32>| {
+        meshemu::with_poison(poison, || frame(host, &t, |list| state(heap, p).dispatch_mesh(list, 4)))
+    };
+    const DIRTY: u32 = 0x3F80_0000;
+
+    let full = draw(pipeline(mesh_emu_sample::MESH), None);
+    no_errors(host, "the sample", &mut warnings);
+    check_quads(&full, "the sample", 0..4);
+    let one = draw(pipeline(&variant(Variant { one: true, ..Default::default() })), None);
+    no_errors(host, "one triangle per group", &mut warnings);
+    assert_ne!(one, full);
+    let none = vec![[0.0f32; 4]; full.len()];
+
+    let cases: [(&str, Variant, &Image); 6] = [
+        ("no request", Variant::default(), &full),
+        ("edge flags", Variant { edges: true, ..Default::default() }, &full),
+        ("1 triangle", Variant { alloc: Some(4 | 1 << 12), ..Default::default() }, &one),
+        ("3 vertices, lane 0", Variant { alloc: Some(3 | 2 << 12), lane0: true, ..Default::default() }, &one),
+        ("2 vertices, lane 0, edge flags", Variant { alloc: Some(2 | 2 << 12), lane0: true, edges: true, ..Default::default() }, &none),
+        ("past the slots, lane 0", Variant { alloc: Some(0xFFF | 0xFFF << 12), lane0: true, ..Default::default() }, &full),
+    ];
+    for (what, v, expected) in cases {
+        let p = pipeline(&variant(v));
+        let expect_counts = if v.alloc.is_some() {
+            victory_shader::emit::EmuCounts::Runtime
+        } else {
+            victory_shader::emit::EmuCounts::Declared
+        };
+        assert_eq!(p.emu.as_deref().expect("emulated").emu.counts, expect_counts, "{what}");
+        for (poison, name) in [(DIRTY, "dirty"), (meshemu::POISON, "NaN")] {
+            let image = draw(p, Some(poison));
+            no_errors(host, &format!("{what}, {name} slots"), &mut warnings);
+            assert!(&image == expected, "{what}, {name} slots: not the expected image");
+        }
+    }
+    TEST_PIPELINE.set(None);
     eprintln!("debug layer warnings: {}", warnings.len());
     for w in warnings.iter().take(20) {
         eprintln!("  {w}");

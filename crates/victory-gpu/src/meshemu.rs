@@ -39,21 +39,31 @@
 //! or z past one) is counted (`indirect_clamped` in the line), read from
 //! the list's budget buffer when the list is reset.
 //!
+//! `VICTORY_MESH_EMU_POISON=1` (diagnostics, default off): before the
+//! compute form writes a part's slots (in a list's block, after a wrap too)
+//! or an indirect dispatch's span, they are set to `0x7FC00000` (a float
+//! NaN) in every dword (a copy, [`record_poison`]), so a triangle that reads a slot this part
+//! did not write (a stale one) has a NaN corner and is not drawn: if the
+//! stretched triangles go away with it, they read stale slots.
+//!
 //! The counts, logged once a second while they change (and at the first
 //! frame after they do): translated mesh shaders and those with
 //! per-primitive outputs (`PSG1`, which the compute form refuses until
 //! Phase 4 pulls them from a buffer: no geometry shader, as Pascal runs
 //! them slowly and they would see the culled slots), pixel shaders that
 //! read `SV_Barycentrics` (which Pascal lacks), shaders that need 64-bit
-//! typed atomics, and compute forms made and refused.
+//! typed atomics, and compute forms made and refused, and of those made,
+//! where their vertex and triangle counts come from (`EmuCounts`: the
+//! program's allocation request, or the slot counts, as a fallback when
+//! the request's counts cannot safely reach every thread).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::*;
 
 use victory_shader::HwStage;
-use victory_shader::emit::{HostShader, feature};
+use victory_shader::emit::{EmuCounts, HostShader, feature};
 
 /// What `VICTORY_MESH_EMULATION` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +136,7 @@ pub(crate) fn wanted(native: bool) -> bool {
 /// translated, reading barycentrics; shaders needing 64-bit typed atomics;
 /// compute forms made, refused; then the draws ([`Draws`]).
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
-const COUNTED: usize = 18;
+const COUNTED: usize = 20;
 const MESH: usize = 0;
 const MESH_PSG1: usize = 1;
 const PIXEL: usize = 2;
@@ -145,6 +155,8 @@ const DROPPED_OTHER: usize = 14;
 const INDIRECT: usize = 15;
 const INDIRECT_RECORDS: usize = 16;
 const INDIRECT_CLAMPED: usize = 17;
+const COUNTS_RUNTIME: usize = 18;
+const COUNTS_FALLBACK: usize = 19;
 
 /// What happened to an emulated draw, for [`count`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,8 +248,29 @@ pub(crate) fn translated(host: &HostShader) {
 /// reason once per reason.
 pub(crate) fn emulated(shader: &str, result: &Result<HostShader, String>) {
     match result {
-        Ok(_) => {
+        Ok(host) => {
             COUNTS[EMULATED].fetch_add(1, Relaxed);
+            let counts = host.mesh_emu.as_ref().map(|e| e.counts).unwrap_or_default();
+            match counts {
+                EmuCounts::Runtime => {
+                    COUNTS[COUNTS_RUNTIME].fetch_add(1, Relaxed);
+                }
+                EmuCounts::Fallback(_) => {
+                    COUNTS[COUNTS_FALLBACK].fetch_add(1, Relaxed);
+                    let why = counts.fallback().unwrap_or("?");
+                    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    if !seen.contains(&why) {
+                        seen.push(why);
+                        tracing::warn!(
+                            shader,
+                            why,
+                            "mesh emulation: the compute form keeps the slot counts though the program sends its own (logged once per reason)"
+                        );
+                    }
+                }
+                EmuCounts::Declared => {}
+            }
         }
         Err(e) => {
             COUNTS[EMULATION_REFUSED].fetch_add(1, Relaxed);
@@ -272,7 +305,8 @@ fn line(c: [u64; COUNTED]) -> String {
     format!(
         "mesh emulation so far: {} mesh shaders translated, {} with per-primitive outputs (PSG1); \
          {} pixel shaders, {} reading barycentrics; {} shaders needing 64-bit typed atomics; \
-         compute forms made {}, refused {}; emulated pipelines made {}, refused {}; \
+         compute forms made {}, refused {} (counts from the allocation request {}, slot counts as a fallback {}); \
+         emulated pipelines made {}, refused {}; \
          draws {} in {} parts of {} groups, {} wraps; indirect draws {} of {} records, \
          indirect_clamped {}; dropped {} for want of ring room, {} otherwise; \
          ring blocks held {held} (most {peak}) of {}, indirect spans of {} (VICTORY_MESH_EMULATION={:?})",
@@ -283,6 +317,8 @@ fn line(c: [u64; COUNTED]) -> String {
         c[ATOMIC_TYPED64],
         c[EMULATED],
         c[EMULATION_REFUSED],
+        c[COUNTS_RUNTIME],
+        c[COUNTS_FALLBACK],
         c[PIPELINES],
         c[PIPELINES_REFUSED],
         c[DRAWS],
@@ -298,6 +334,88 @@ fn line(c: [u64; COUNTED]) -> String {
         span_blocks(),
         mode(),
     )
+}
+
+/// What `VICTORY_MESH_EMU_POISON` clears slots to: a float NaN.
+pub(crate) const POISON: u32 = 0x7FC0_0000;
+
+/// `VICTORY_MESH_EMU_POISON=1`, read once: the value slots are cleared to
+/// before the compute form writes them, or `None` (the default). Tests set
+/// their own ([`with_poison`]).
+pub(crate) fn poison() -> Option<u32> {
+    if let Some(forced) = POISON_FORCED.get() {
+        return forced;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_MESH_EMU_POISON").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_MESH_EMU_POISON=1: the slots of every emulated mesh draw are cleared to NaN before it writes them");
+        }
+        on
+    });
+    on.then_some(POISON)
+}
+
+thread_local! {
+    static POISON_FORCED: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` with slots cleared to `value` (or not, `None`) on this thread,
+/// whatever `VICTORY_MESH_EMU_POISON` says.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn with_poison<T>(value: Option<u32>, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Option<u32>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            POISON_FORCED.set(self.0);
+        }
+    }
+    let _reset = Reset(POISON_FORCED.replace(Some(value)));
+    f()
+}
+
+/// Records `bytes` of the ring from byte `at` set to `value` in every
+/// dword, the ring going from the common state to the unordered access
+/// state (which the compute form's pass wants next): COMMON → COPY_DEST,
+/// copies from an upload buffer of [`BLOCK`] bytes of `value` (made once
+/// per value), COPY_DEST → UNORDERED_ACCESS, which orders the copies before
+/// the compute form's writes. (A copy, not `ClearUnorderedAccessViewUint`:
+/// the debug layer refused the clear's handles in the runtime's heaps.)
+pub(crate) fn record_poison(list: &crate::host::HostList, ring: &Ring, (at, bytes): (u64, u64), value: u32) {
+    static SOURCES: Mutex<Vec<(u32, ID3D12Resource)>> = Mutex::new(Vec::new());
+    let l = &list.list;
+    let source = {
+        let mut sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+        match sources.iter().find(|s| s.0 == value) {
+            Some((_, b)) => Some(b.clone()),
+            None => crate::host::host().and_then(|h| h.upload_buffer(BLOCK)).map(|(b, data)| {
+                // SAFETY: the buffer's whole mapping, BLOCK bytes.
+                unsafe { std::slice::from_raw_parts_mut(data.cast::<u32>(), (BLOCK / 4) as usize).fill(value) };
+                crate::host::name(&b, || format!("mesh emulation poison {value:#x}"));
+                sources.push((value, b.clone()));
+                b
+            }),
+        }
+    };
+    let barrier = |before, after| crate::host::transition(&ring.buffer, before, after);
+    // SAFETY: an open list; the ring and the source live as long as the
+    // process; the range lies inside the ring.
+    unsafe {
+        match source {
+            Some(source) => {
+                l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                let mut done = 0;
+                while done < bytes {
+                    let n = (bytes - done).min(BLOCK);
+                    l.CopyBufferRegion(&ring.buffer, at + done, &source, 0, n);
+                    done += n;
+                }
+                l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            }
+            None => l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]),
+        }
+    }
 }
 
 /// The slot ring's default size in MiB.
@@ -555,6 +673,7 @@ impl Drop for RingUse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
 
     #[test]
     fn the_switch_reads_its_values() {
