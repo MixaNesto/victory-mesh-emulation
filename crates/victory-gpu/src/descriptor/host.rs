@@ -490,6 +490,33 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
 /// ([`buffer_view_ok`]), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Title view slots read past the host view heap's title slots (with the
+/// heap capped at [`PORTABLE_VIEWS`], those from `PORTABLE_VIEWS - DYNAMIC
+/// - 1` = 737 855 on, which read nothing): how many reads, the highest
+/// slot, and the heap's title slots.
+static PAST_HEAP_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PAST_HEAP_HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PAST_HEAP_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The reads of title view slots past the host heap so far, as a log line,
+/// if there are more than at the last line: whether the view heap cap
+/// leaves the title's views out. Only reads the runtime makes (views
+/// mirrored for a draw or a table); a shader indexing past the cap reads
+/// the null slot on the GPU, uncounted.
+pub(crate) fn past_heap_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let reads = PAST_HEAP_READS.load(Relaxed);
+    if LAST.swap(reads, Relaxed) == reads {
+        return None;
+    }
+    Some(format!(
+        "title view slots past the host view heap's {} so far: {reads} reads, highest slot {}",
+        PAST_HEAP_COUNT.load(Relaxed),
+        PAST_HEAP_HIGHEST.load(Relaxed),
+    ))
+}
+
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
 /// it.
@@ -1489,10 +1516,11 @@ impl HostHeap {
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         if index >= self.count {
-            // Diagnostic (NVIDIA heap cap): the highest title slot past the
-            // host heap seen so far.
-            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+            // Diagnostic (NVIDIA heap cap): every title slot past the host
+            // heap read, and the highest seen so far ([`past_heap_line`]).
+            PAST_HEAP_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PAST_HEAP_COUNT.store(self.count, std::sync::atomic::Ordering::Relaxed);
+            if PAST_HEAP_HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
                 tracing::warn!(
                     index,
                     count = self.count,
