@@ -44,6 +44,59 @@ pub const MESH: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// How [`variant`] changes [`MESH`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Variant {
+    /// Both triangles carry their three edge flags (bits 9, 19, 29).
+    pub edges: bool,
+    /// Lane 1 culls its triangle (bit 31): the image of one triangle per
+    /// group.
+    pub one: bool,
+    /// An allocation request (`s_sendmsg` GS_ALLOC_REQ) with this M0
+    /// (vertices | triangles << 12) first: sent by every lane, or with
+    /// `lane0` by lane 0 alone (an `s_and_saveexec` / `s_cbranch_execz`
+    /// region, the others waiting at its end).
+    pub alloc: Option<u32>,
+    pub lane0: bool,
+}
+
+/// [`MESH`] changed as `v` says.
+pub fn variant(v: Variant) -> Vec<u32> {
+    let mut w = MESH.to_vec();
+    let edges = (1 << 9) | (1 << 19) | (1 << 29);
+    for x in w.iter_mut() {
+        match *x {
+            0x0020_0400 | 0x0020_0C01 if v.edges => *x |= edges,
+            _ => {}
+        }
+    }
+    if v.one {
+        let at = w.iter().position(|&x| x & !edges == 0x0020_0C01).expect("lane 1's triangle");
+        w[at] = 0x8000_0000;
+    }
+    if let Some(m0) = v.alloc {
+        let request = [
+            0xBEFC_03FF, m0, // s_mov_b32 m0, <m0>
+            0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+        ];
+        let first: Vec<u32> = if v.lane0 {
+            let mut r = vec![
+                0xD765_0001, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+                0x7D84_0280, // v_cmp_eq_u32 vcc, 0, v1
+                0xBE84_3C6A, // s_and_saveexec_b32 s4, vcc_lo
+                0xBF88_0003, // s_cbranch_execz (past the request)
+            ];
+            r.extend(request);
+            r.push(0x887E_047E); // s_or_b32 exec_lo, exec_lo, s4
+            r
+        } else {
+            request.to_vec()
+        };
+        w.splice(0..0, first);
+    }
+    w
+}
+
 /// The pixel program: TEXCOORD0 (attr 0) interpolated, as the target.
 pub fn pixel_words() -> Vec<u32> {
     let mut w = Vec::new();
@@ -95,7 +148,7 @@ pub fn words(w: &[u32]) -> Vec<u8> {
     w.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-fn mesh_native() -> NativeProgram {
+fn mesh_native(code: &[u32]) -> NativeProgram {
     NativeProgram {
         stage: HwStage::Ms,
         wave64: false,
@@ -117,20 +170,25 @@ fn mesh_native() -> NativeProgram {
             topology: 2,
             lds_bytes: 0,
         }),
-        code: words(MESH),
+        code: words(code),
     }
 }
 
 /// The mesh form, or with `emulated` the compute form; `prims` gives the
 /// container a per-primitive row (`PSG1`).
 pub fn mesh(emulated: bool, prims: bool) -> Result<HostShader, ShaderError> {
+    mesh_of(MESH, emulated, prims)
+}
+
+/// As [`mesh`], of the program `code` (a [`variant`] of [`MESH`]).
+pub fn mesh_of(code: &[u32], emulated: bool, prims: bool) -> Result<HostShader, ShaderError> {
     let osg1 = container::signature(&varyings(), false);
     let psg1 = container::signature(&[element("PRIMDATA", 0, 0)], false);
     let mut parts = vec![(FourCC::OSG1, &osg1[..])];
     if prims {
         parts.push((FourCC::PSG1, &psg1[..]));
     }
-    let native = mesh_native();
+    let native = mesh_native(code);
     if emulated {
         with_mesh_emulation(|| translate_words(&native, &parts))
     } else {

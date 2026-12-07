@@ -80,6 +80,65 @@ pub struct MeshEmu {
     /// The output signature (an `OSG1` part's bytes): the vertex shader's
     /// outputs, the mesh form's.
     pub outputs: Vec<u8>,
+    /// Where the vertex and triangle counts come from.
+    pub counts: EmuCounts,
+}
+
+/// Where the compute form's vertex and triangle counts come from: past them
+/// a lane writes no vertex, and a triangle is culled (as is one naming a
+/// vertex past them).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EmuCounts {
+    /// The slot counts (the declared maxima cut to the lanes): the program
+    /// sends no allocation request.
+    #[default]
+    Declared,
+    /// The program's own, from its allocation request (`s_sendmsg`
+    /// GS_ALLOC_REQ), clamped to the slot counts.
+    Runtime,
+    /// The slot counts, though the program sends a request:
+    /// [`EMU_COUNT_FALLBACKS`]`[n]` says why.
+    Fallback(u8),
+}
+
+/// Why a compute form keeps the slot counts though its program sends an
+/// allocation request ([`EmuCounts::Fallback`]).
+pub const EMU_COUNT_FALLBACKS: [&str; 5] = [
+    "several allocation requests",
+    "a loop (a lane cut out of it would never reach the group's meeting)",
+    "an indirect exit",
+    "no point every thread reaches between the allocation request and the exports",
+    "an allocation request whose M0 is not known",
+];
+
+impl EmuCounts {
+    /// As a number (the shader cache's): 0 declared, 1 runtime, 2 + n
+    /// fallback n.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Declared => 0,
+            Self::Runtime => 1,
+            Self::Fallback(n) => 2 + u32::from(n),
+        }
+    }
+
+    /// From [`EmuCounts::code`]; None for a number it does not give.
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Declared),
+            1 => Some(Self::Runtime),
+            n if ((n - 2) as usize) < EMU_COUNT_FALLBACKS.len() => Some(Self::Fallback((n - 2) as u8)),
+            _ => None,
+        }
+    }
+
+    /// Why the counts fell back, if they did.
+    pub fn fallback(self) -> Option<&'static str> {
+        match self {
+            Self::Fallback(n) => EMU_COUNT_FALLBACKS.get(usize::from(n)).copied(),
+            _ => None,
+        }
+    }
 }
 
 impl MeshEmu {
