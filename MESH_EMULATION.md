@@ -1,15 +1,20 @@
 # Mesh shader emulation for D3D12 feature level 12_1 GPUs
 
-Console mesh programs (GFX10 NGG / primitive shaders) are normally translated to DXIL mesh shaders
-(`ms_6_5`/`ms_6_6`). GPUs without mesh shaders cannot run those. Examples are NVIDIA Pascal (GTX 10xx) and
-AMD RDNA1 (RX 5000), both D3D12 feature level 12_1 and both without
-`D3D12_MESH_SHADER_TIER_1`. Mesh emulation translates each mesh program a second time, as a compute
-shader. The compute shader writes the program's vertices and triangles into a buffer. An ordinary
-indexed draw then reads them back through a small vertex shader, and the title's pixel shader is
-unchanged.
+This branch adds a **compute-based mesh shader emulation backend** to the runtime's D3D12 renderer,
+for GPUs that have D3D12 feature level 12_1 and Shader Model 6.6 but no hardware mesh shaders
+(no `D3D12_MESH_SHADER_TIER_1`), such as NVIDIA Pascal (GTX 10xx) and AMD RDNA1 (RX 5000).
 
-The native mesh-shader path is not affected. On a GPU with mesh shaders, `auto` mode keeps using
-it.
+Console mesh programs (GFX10 NGG / primitive shaders) are normally translated to DXIL mesh shaders.
+With emulation on, each mesh program is translated a second time as a DXIL **compute** shader that
+writes its vertices and triangles into a GPU buffer (the *slot ring*); an ordinary indexed draw
+then reads them back through a small generated vertex shader, with the title's pixel shader
+unchanged. Direct (`DispatchMesh`) and indirect (`ExecuteIndirect`) mesh dispatches are both
+supported.
+
+The native mesh-shader path is unchanged: in `auto` mode a GPU with mesh shaders keeps using it.
+
+Requirements: Windows 10/11 with a D3D12 GPU at feature level 12_1 and Shader Model 6.6 (current
+drivers), the Rust toolchain pinned in `rust-toolchain.toml` to build.
 
 ## Architecture
 
