@@ -724,7 +724,7 @@ fn emulated_indirect_mesh_draws_run_through_the_runtime() {
 /// the NaN poison, which a correct draw never reads. No debug layer error.
 #[test]
 fn emulated_mesh_counts_come_from_the_allocation_request() {
-    use mesh_emu_sample::{Variant, mesh_of, variant};
+    use mesh_emu_sample::{Title, Variant, mesh_of, variant};
     let Some(host) = crate::host::host() else {
         eprintln!("no host device; skipped");
         return;
@@ -771,7 +771,17 @@ fn emulated_mesh_counts_come_from_the_allocation_request() {
         ("2 vertices, lane 0, edge flags", Variant { alloc: Some(2 | 2 << 12), lane0: true, edges: true, ..Default::default() }, &none),
         ("past the slots, lane 0", Variant { alloc: Some(0xFFF | 0xFFF << 12), lane0: true, ..Default::default() }, &full),
     ];
-    for (what, v, expected) in cases {
+    // As the title's compiler places the request (lane 0 of the group, an
+    // empty branch of its own, a merge with barriers), with a loop before it.
+    let title = |m0: u32, t: Title| Variant { alloc: Some(m0), title: Some(t), ..Default::default() };
+    let looped = Title { loop_branch: true, ..Default::default() };
+    let titled: [(&str, Variant, &Image); 4] = [
+        ("title-shaped, 1 triangle", title(4 | 1 << 12, Title::default()), &one),
+        ("title-shaped, no vertices", title(0, Title::default()), &none),
+        ("title-shaped after a loop, 3 vertices", title(3 | 2 << 12, looped), &one),
+        ("title-shaped, the group ends when empty", title(0, Title { end_when_empty: true, ..Default::default() }), &none),
+    ];
+    for (what, v, expected) in cases.into_iter().chain(titled) {
         let p = pipeline(&variant(v));
         let expect_counts = if v.alloc.is_some() {
             victory_shader::emit::EmuCounts::Runtime

@@ -349,99 +349,181 @@ pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
 
-/// Instructions that read a lane mask (not EXEC implicitly, not a lane's
-/// bit) as a number.
 /// Mesh emulation: where the compute form takes its counts from, and where
 /// the group meets (a group barrier) so that every thread reads the counts
 /// the allocation request sent: the IR block and the instruction the
 /// meeting goes before (`usize::MAX`: just after the request, in its block).
 ///
-/// The console sends the request from one wave (often from one lane, in a
-/// branch); the host keeps the counts in shared memory, starting at the slot
-/// counts. A meeting needs a block every thread runs (it post-dominates the
-/// entry), that follows the request on every path (it post-dominates the
-/// request's block) and comes before every export (it dominates each export's
-/// block): the request's own block where it is one, else the first such
-/// block. A program with a loop has none (a lane cut out of the loop at its
-/// iteration limit leaves the program and would never arrive), nor one with
-/// several requests: they keep the slot counts.
+/// The console sends the request from one lane of the group (`v_cmpx` on the
+/// group's thread index, then `s_cbranch_execz` past it); with counts it
+/// cannot draw (0, or past the limits) that lane sends one vertex and one
+/// null primitive and exports them in a branch of its own; then the group
+/// merges (a title barrier), and the exports follow. The host keeps the
+/// counts in shared memory, starting at the slot counts. The graph is the
+/// lane's (`Structured::exits`), the one the host program branches by.
+///
+/// A meeting is a block every thread runs exactly once: it post-dominates
+/// the entry (no thread leaves the program before it) and lies on no cycle.
+/// It follows the request on every path (it post-dominates the request's
+/// block), and every export comes after it (the meeting dominates the
+/// export's block) or after the request in the lane that sent it (the
+/// request's block dominates the export's: that lane reads the counts it
+/// stored itself). The request's own block where it is one, else the first
+/// such block.
+///
+/// Loops: one whose back edge is a branch leaves through its exit at the
+/// iteration limit (`count_iteration`), so it still reaches the meeting;
+/// one closed by a plain jump is left from the program at the limit
+/// (`abort_block`) and keeps the slot counts if the meeting can follow it.
+/// The request itself on a cycle (sent again and again) keeps them too, as
+/// do several requests and an indirect exit.
 fn count_meeting(
     p: &Program,
+    st: &Structured,
     alloc: &[usize],
-    order: &[usize],
-    index: &[usize],
-    idom: &[usize],
+    ir_index: &[usize],
 ) -> (super::mesh_emu::EmuCounts, Option<(usize, usize)>) {
     use super::mesh_emu::EmuCounts::{Declared, Fallback, Runtime};
+    let n = p.blocks.len();
     let is_request = |i: &Inst| {
         i.name() == "s_sendmsg" && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
     };
-    let exports: Vec<usize> = order
-        .iter()
-        .copied()
-        .filter(|&b| p.blocks[b].insts.iter().any(|i| matches!(i.fields, Fields::Exp { .. })))
-        .collect();
+    let is_export = |i: &Inst| matches!(i.fields, Fields::Exp { .. });
     let &[a] = alloc else {
         return if alloc.is_empty() { (Declared, None) } else { (Fallback(0), None) };
     };
-    if index[a] == usize::MAX || exports.is_empty() {
+    if st.exits.len() != n || st.exits.contains(&LaneExit::Indirect) {
+        return (Fallback(2), None);
+    }
+    let succ: Vec<Vec<usize>> = st
+        .exits
+        .iter()
+        .map(|e| match *e {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        })
+        .collect();
+    // Reverse postorder of the lane's graph from the entry (block 0).
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let mut stack = vec![(0usize, 0usize)];
+    seen[0] = true;
+    while let Some(&mut (b, ref mut next)) = stack.last_mut() {
+        if let Some(&t) = succ[b].get(*next) {
+            *next += 1;
+            if !seen[t] {
+                seen[t] = true;
+                stack.push((t, 0));
+            }
+        } else {
+            order.push(b);
+            stack.pop();
+        }
+    }
+    order.reverse();
+    let exports: Vec<usize> =
+        order.iter().copied().filter(|&b| p.blocks[b].insts.iter().any(is_export)).collect();
+    if !seen[a] || exports.is_empty() {
         return (Declared, None);
     }
     let requests: Vec<usize> = (0..p.blocks[a].insts.len()).filter(|&i| is_request(&p.blocks[a].insts[i])).collect();
     let &[request] = &requests[..] else {
         return (Fallback(0), None);
     };
-    if order.iter().any(|&b| p.blocks[b].exit == Exit::Indirect) {
-        return (Fallback(2), None);
-    }
-    if order
-        .iter()
-        .any(|&b| p.blocks[b].exit.successors().iter().any(|&t| index[t] <= index[b]))
-    {
+    // Blocks reachable from each block (itself only by a cycle), as bitsets.
+    let words = n.div_ceil(64);
+    let bit = |s: &[u64], b: usize| s[b / 64] >> (b % 64) & 1 == 1;
+    let reach: Vec<Vec<u64>> = (0..n)
+        .map(|b| {
+            let mut r = vec![0u64; words];
+            let mut todo = succ[b].clone();
+            while let Some(t) = todo.pop() {
+                if !bit(&r, t) {
+                    r[t / 64] |= 1 << (t % 64);
+                    todo.extend(&succ[t]);
+                }
+            }
+            r
+        })
+        .collect();
+    let cyclic = |b: usize| bit(&reach[b], b);
+    // Every block must reach an end: a cycle with no way out would hold its
+    // lanes from the meeting for ever.
+    let ends: Vec<usize> = order.iter().copied().filter(|&b| succ[b].is_empty()).collect();
+    if order.iter().any(|&b| !ends.iter().any(|&e| e == b || bit(&reach[b], e))) || cyclic(a) {
         return (Fallback(1), None);
     }
-    // Post-dominators of the reachable blocks (bitsets; a virtual exit
-    // after every end), in reverse postorder backwards (no loops: one pass).
-    let n = p.blocks.len();
-    let words = n.div_ceil(64);
-    let mut pdom: Vec<Vec<u64>> = vec![vec![0; words]; n];
-    for &b in order.iter().rev() {
-        let succ = p.blocks[b].exit.successors();
-        let mut v = if succ.is_empty() { vec![0; words] } else { vec![u64::MAX; words] };
-        for &t in &succ {
-            for w in 0..words {
-                v[w] &= pdom[t][w];
+    // Post-dominators (a virtual exit after every end) and dominators, to a
+    // fixed point over the cycles.
+    let full = {
+        let mut v = vec![0u64; words];
+        for &b in &order {
+            v[b / 64] |= 1 << (b % 64);
+        }
+        v
+    };
+    let solve = |edges: &dyn Fn(usize) -> Vec<usize>, walk: &[usize]| {
+        let mut sets: Vec<Vec<u64>> = vec![full.clone(); n];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in walk {
+                let from = edges(b);
+                let mut v = if from.is_empty() { vec![0u64; words] } else { full.clone() };
+                for &t in &from {
+                    for w in 0..words {
+                        v[w] &= sets[t][w];
+                    }
+                }
+                v[b / 64] |= 1 << (b % 64);
+                if v != sets[b] {
+                    sets[b] = v;
+                    changed = true;
+                }
             }
         }
-        v[b / 64] |= 1 << (b % 64);
-        pdom[b] = v;
-    }
-    let post = |d: usize, b: usize| pdom[b][d / 64] >> (d % 64) & 1 == 1;
-    let dominates = |d: usize, mut b: usize| loop {
-        if b == d {
-            break true;
-        }
-        if idom[b] == b || idom[b] == usize::MAX {
-            break false;
-        }
-        b = idom[b];
+        sets
     };
-    let entry = order[0];
-    let meets = |m: usize| post(m, entry) && post(m, a) && exports.iter().all(|&e| dominates(m, e));
-    if meets(a) {
-        // An export before the request in its block would read the counts
-        // before they are sent.
-        if p.blocks[a].insts[..request].iter().any(|i| matches!(i.fields, Fields::Exp { .. })) {
-            return (Fallback(3), None);
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &b in &order {
+        for &t in &succ[b] {
+            preds[t].push(b);
         }
-        return (Runtime, Some((a, usize::MAX)));
     }
-    match order.iter().copied().find(|&m| m != a && meets(m)) {
-        Some(m) => (Runtime, Some((m, 0))),
-        None => (Fallback(3), None),
+    let backwards: Vec<usize> = order.iter().rev().copied().collect();
+    let pdom = solve(&|b| succ[b].clone(), &backwards);
+    let dom = solve(&|b| preds[b].clone(), &order);
+    let entry = order[0];
+    let meets = |m: usize| {
+        !cyclic(m)
+            && bit(&pdom[entry], m)
+            && bit(&pdom[a], m)
+            && exports.iter().all(|&e| bit(&dom[e], m) || bit(&dom[e], a))
+    };
+    let Some(m) = order.iter().copied().find(|&m| meets(m)) else {
+        return (Fallback(3), None);
+    };
+    // A loop closed by a plain jump that the meeting can follow: a lane cut
+    // out of it at the limit leaves the program without meeting. Back edges
+    // as the lowering counts them (`exit`): to a block no later in the IR's
+    // reverse postorder (`ir_index`).
+    let cut_out = order.iter().any(|&b| {
+        matches!(st.exits[b], LaneExit::Jump(t) if ir_index[t] <= ir_index[b] && bit(&reach[b], m))
+    });
+    if cut_out {
+        return (Fallback(1), None);
     }
+    // An export in the request's block before the request would read the
+    // counts before they are sent.
+    if p.blocks[a].insts[..request].iter().any(is_export) {
+        return (Fallback(3), None);
+    }
+    if m == a { (Runtime, Some((a, usize::MAX))) } else { (Runtime, Some((m, 0))) }
 }
 
+/// Instructions that read a lane mask (not EXEC implicitly, not a lane's
+/// bit) as a number.
 /// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
@@ -1584,7 +1666,7 @@ impl<'a> Lower<'a> {
                 }
             }
             if x.mesh_emu {
-                (emu_counts, count_meeting) = self::count_meeting(p, &alloc, &order, &index, &idom);
+                (emu_counts, count_meeting) = self::count_meeting(p, x.st, &alloc, &index);
             }
         }
         LAST_WAVES.set(Some((

@@ -452,7 +452,28 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
+    let mesh = programs.iter().any(|p| p.stage == HwStage::Ms);
     translate_programs(&container, programs, &example, t, checks);
+    // `VICTORY_MESH_EMU_COUNTS=1`: each mesh program's compute form, and where
+    // its emitted counts come from (`emit::EmuCounts`), one line on stderr.
+    if mesh && std::env::var_os("VICTORY_MESH_EMU_COUNTS").is_some() {
+        let counts = match emit::translate_mesh_emulated(&bytes) {
+            Ok(mut s) => match s.mesh_emu.clone().map(|e| e.counts) {
+                // With `--validate`, the compute form is validated too.
+                _ if let Some(Err(text)) = checks.validator.as_mut().map(|v| v.validate(&mut s.dxil)) => {
+                    format!("invalid: {}", text.lines().find(|l| l.contains("error")).unwrap_or(""))
+                }
+                Some(emit::EmuCounts::Fallback(why)) => format!(
+                    "fallback: {}",
+                    emit::EMU_COUNT_FALLBACKS.get(usize::from(why)).copied().unwrap_or("?")
+                ),
+                Some(c) => format!("{c:?}"),
+                None => "no compute form".into(),
+            },
+            Err(e) => format!("refused: {e}"),
+        };
+        eprintln!("mesh-emu-counts {}  {counts}", example());
+    }
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
