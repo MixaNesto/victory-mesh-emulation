@@ -72,8 +72,16 @@ pub struct Variant {
 pub struct Title {
     /// A loop before it all, closed by a branch on its count (three turns).
     pub loop_branch: bool,
-    /// A loop before it all, closed by a plain jump and left by a branch.
+    /// A loop before it all, closed by a plain jump and left by a branch
+    /// that every turn passes.
     pub loop_jump: bool,
+    /// With `loop_jump`, the turns before the second skip the branch that
+    /// leaves (it does not dominate the jump back): the loop has no exit
+    /// every turn passes.
+    pub loop_skips_exit: bool,
+    /// With `loop_jump`, the branch out tests a count the loop never
+    /// reaches (`s8 == 0`): it runs to the iteration limit and leaves there.
+    pub loop_runaway: bool,
     /// Lane 0 ends the program in the empty branch (`s_endpgm`) instead of
     /// exporting: it never reaches the merge.
     pub leave: bool,
@@ -123,8 +131,18 @@ fn title_request(m0: u32, t: Title) -> Code {
         c.place(top);
         c.w.push(0x8008_8108); // s_add_u32 s8, s8, 1
         if t.loop_jump {
-            c.w.push(0xBF09_8308); // s_cmp_ge_u32 s8, 3
+            let latch = c.label();
+            if t.loop_skips_exit {
+                c.w.push(0xBF0A_8208); // s_cmp_lt_u32 s8, 2
+                c.branch(0xBF85_0000, latch); // s_cbranch_scc1 latch
+            }
+            c.w.push(if t.loop_runaway {
+                0xBF06_8008 // s_cmp_eq_u32 s8, 0
+            } else {
+                0xBF09_8308 // s_cmp_ge_u32 s8, 3
+            });
             c.branch(0xBF85_0000, out); // s_cbranch_scc1 out
+            c.place(latch);
             c.branch(0xBF82_0000, top); // s_branch top
         } else {
             c.w.push(0xBF0A_8308); // s_cmp_lt_u32 s8, 3

@@ -468,6 +468,22 @@ fn the_title_shaped_variants_are_what_they_say() {
     ];
     assert_eq!(jump[..expected.len()], expected, "{jump:#?}");
     assert!(jump.windows(2).any(|w| w[0] == "s_barrier" && w[1] == "s_endpgm"), "{jump:#?}");
+    let skips: Vec<String> =
+        crate::gfx10::decode(&words(&title(0, Title { loop_jump: true, loop_skips_exit: true, ..Default::default() })))
+            .unwrap()
+            .iter()
+            .map(|i| i.text(false))
+            .collect();
+    let expected = [
+        "s_mov_b32 s8, 0",
+        "s_add_u32 s8, s8, 1",
+        "s_cmp_lt_u32 s8, 2",
+        "s_cbranch_scc1 label_0018",
+        "s_cmp_ge_u32 s8, 3",
+        "s_cbranch_scc1 label_001C",
+        "s_branch label_0004",
+    ];
+    assert_eq!(skips[..expected.len()], expected, "{skips:#?}");
 }
 
 #[test]
@@ -483,9 +499,14 @@ fn title_shaped_requests_set_the_counts() {
         assert_eq!(counts(t), EmuCounts::Runtime, "{t:?}");
         validate(&format!("cs ({t:?})"), &mesh_of(&title(4 | 1 << 12, t), true, false).unwrap().dxil);
     }
-    // A loop closed by a plain jump before the merge: a lane cut out of it
-    // at the iteration limit leaves the program, so no meeting is safe.
-    assert_eq!(counts(Title { loop_jump: true, ..plain }), EmuCounts::Fallback(1));
+    // A loop closed by a plain jump before the merge, whose exit every turn
+    // passes: at the iteration limit a lane leaves by that exit and meets.
+    let jumped = Title { loop_jump: true, ..plain };
+    assert_eq!(counts(jumped), EmuCounts::Runtime);
+    validate("cs (a loop closed by a plain jump)", &mesh_of(&title(4 | 1 << 12, jumped), true, false).unwrap().dxil);
+    // Without such an exit a lane cut out at the limit leaves the program,
+    // so no meeting is safe.
+    assert_eq!(counts(Title { loop_jump: true, loop_skips_exit: true, ..plain }), EmuCounts::Fallback(1));
     // Lane 0 leaves in the empty branch: no block every thread reaches.
     assert_eq!(counts(Title { leave: true, ..plain }), EmuCounts::Fallback(3));
 }
@@ -504,7 +525,7 @@ fn title_shaped_request_counts_cut_the_draw() {
     let ends = Title { end_when_empty: true, ..plain };
     // Each on a slot buffer of DIRTY dwords: a vertex slot or a triangle
     // past the counts would show.
-    let cases: [(u32, Title, &[[f32; 4]]); 9] = [
+    let cases: [(u32, Title, &[[f32; 4]]); 11] = [
         (4 | 2 << 12, plain, &full),
         (4 | 1 << 12, plain, &one),
         (3 | 2 << 12, plain, &one),
@@ -514,12 +535,37 @@ fn title_shaped_request_counts_cut_the_draw() {
         (4 | 2 << 12, looped, &full),
         (0, ends, &none),
         (4 | 1 << 12, ends, &one),
-        // The slot counts (a plain-jump loop: the fallback) draw it all.
-        (4 | 1 << 12, Title { loop_jump: true, ..plain }, &full),
+        // A loop closed by a plain jump with an exit every turn passes.
+        (4 | 1 << 12, Title { loop_jump: true, ..plain }, &one),
+        (0, Title { loop_jump: true, end_when_empty: true, ..plain }, &none),
+        // The slot counts (a plain-jump loop without one: the fallback)
+        // draw it all.
+        (4 | 1 << 12, Title { loop_jump: true, loop_skips_exit: true, ..plain }, &full),
     ];
     for (m0, t, expected) in cases {
         let code = title(m0, t);
         let what = format!("title-shaped M0 {m0:#x}, {t:?}");
         same_image(&what, |h| emulated_image(h, &code, Some(DIRTY)), &warp, expected);
     }
+}
+
+#[test]
+fn a_runaway_plain_jump_loop_leaves_at_the_limit_and_meets() {
+    use super::EmuCounts;
+    // The loop's way out tests a count it never reaches: every lane runs it
+    // to the iteration limit (256 turns, a bounded loop, no hang) and leaves
+    // by that way out, then meets the group and draws with the request's
+    // counts. WARP only: it checks the limit's way out, not a card.
+    let runaway = Title { loop_jump: true, loop_runaway: true, ..Default::default() };
+    let code = title(4 | 1 << 12, runaway);
+    let cs = mesh_of(&code, true, false).unwrap();
+    assert_eq!(cs.mesh_emu.as_ref().unwrap().counts, EmuCounts::Runtime);
+    validate("cs (a runaway plain-jump loop)", &cs.dxil);
+    let Ok(warp) = Host::new(true) else {
+        eprintln!("no WARP device with SM 6.6; skipped");
+        return;
+    };
+    let one = mesh_image(&warp, &variant(Variant { one: true, ..Default::default() }));
+    let (worst, _) = compare(&emulated_image(&warp, &code, Some(DIRTY)), &one);
+    assert!(worst.0 == 0.0, "a runaway plain-jump loop, WARP: {worst:?}");
 }
