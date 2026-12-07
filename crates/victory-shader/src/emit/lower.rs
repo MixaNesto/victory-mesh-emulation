@@ -311,6 +311,10 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Mesh emulation: loops closed by a plain jump that leave at the
+    /// iteration limit through an exit of their own ([`limit_exits`]): by
+    /// latch, the exiting block and whether its taken side leaves.
+    limit_exits: HashMap<usize, (usize, bool)>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -349,6 +353,184 @@ pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
 
+/// A program's graph as one lane runs it (`Structured::exits`), the one the
+/// host program branches by: successors, predecessors, reverse postorder
+/// from the entry (block 0), and per block, as bitsets over the blocks, what
+/// it reaches (itself only by a cycle), its dominators and its
+/// post-dominators (a virtual exit after every end), to a fixed point over
+/// the cycles. Blocks the entry does not reach are in no set.
+struct LaneGraph {
+    succ: Vec<Vec<usize>>,
+    order: Vec<usize>,
+    reach: Vec<Vec<u64>>,
+    dom: Vec<Vec<u64>>,
+    pdom: Vec<Vec<u64>>,
+}
+
+impl LaneGraph {
+    /// None with an indirect exit (not followed).
+    fn new(st: &Structured) -> Option<LaneGraph> {
+        let n = st.exits.len();
+        if n == 0 || st.exits.contains(&LaneExit::Indirect) {
+            return None;
+        }
+        let succ: Vec<Vec<usize>> = st
+            .exits
+            .iter()
+            .map(|e| match *e {
+                LaneExit::Jump(t) => vec![t],
+                LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+                LaneExit::End | LaneExit::Indirect => Vec::new(),
+            })
+            .collect();
+        let mut order = Vec::with_capacity(n);
+        let mut seen = vec![false; n];
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(&mut (b, ref mut next)) = stack.last_mut() {
+            if let Some(&t) = succ[b].get(*next) {
+                *next += 1;
+                if !seen[t] {
+                    seen[t] = true;
+                    stack.push((t, 0));
+                }
+            } else {
+                order.push(b);
+                stack.pop();
+            }
+        }
+        order.reverse();
+        let words = n.div_ceil(64);
+        let reach: Vec<Vec<u64>> = (0..n)
+            .map(|b| {
+                let mut r = vec![0u64; words];
+                let mut todo = succ[b].clone();
+                while let Some(t) = todo.pop() {
+                    if r[t / 64] >> (t % 64) & 1 == 0 {
+                        r[t / 64] |= 1 << (t % 64);
+                        todo.extend(&succ[t]);
+                    }
+                }
+                r
+            })
+            .collect();
+        let mut full = vec![0u64; words];
+        for &b in &order {
+            full[b / 64] |= 1 << (b % 64);
+        }
+        let solve = |edges: &dyn Fn(usize) -> Vec<usize>, walk: &[usize]| {
+            let mut sets: Vec<Vec<u64>> = vec![full.clone(); n];
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &b in walk {
+                    let from = edges(b);
+                    let mut v = if from.is_empty() { vec![0u64; words] } else { full.clone() };
+                    for &t in &from {
+                        for w in 0..words {
+                            v[w] &= sets[t][w];
+                        }
+                    }
+                    v[b / 64] |= 1 << (b % 64);
+                    if v != sets[b] {
+                        sets[b] = v;
+                        changed = true;
+                    }
+                }
+            }
+            sets
+        };
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &b in &order {
+            for &t in &succ[b] {
+                preds[t].push(b);
+            }
+        }
+        let backwards: Vec<usize> = order.iter().rev().copied().collect();
+        let pdom = solve(&|b| succ[b].clone(), &backwards);
+        let dom = solve(&|b| preds[b].clone(), &order);
+        Some(LaneGraph { succ, order, reach, dom, pdom })
+    }
+
+    fn bit(s: &[u64], b: usize) -> bool {
+        s.get(b / 64).is_some_and(|w| w >> (b % 64) & 1 == 1)
+    }
+    fn reaches(&self, from: usize, to: usize) -> bool {
+        Self::bit(&self.reach[from], to)
+    }
+    fn cyclic(&self, b: usize) -> bool {
+        self.reaches(b, b)
+    }
+    /// `d` dominates `b`.
+    fn dominates(&self, d: usize, b: usize) -> bool {
+        Self::bit(&self.dom[b], d)
+    }
+    /// `d` post-dominates `b`.
+    fn post_dominates(&self, d: usize, b: usize) -> bool {
+        Self::bit(&self.pdom[b], d)
+    }
+}
+
+/// Mesh emulation: loops closed by a plain jump (`LaneExit::Jump` back to a
+/// block no later in the IR's reverse postorder, `ir_index`, as `exit`
+/// counts back edges) that leave at the iteration limit through an exit of
+/// their own instead of the program (`abort_block`): by latch, the block
+/// whose branch leaves the loop and whether its taken side is the way out.
+///
+/// That block is a branch in the loop (the blocks that reach the latch
+/// without passing the header) with one side out of it and the other in it,
+/// neither a back edge, and it dominates the latch: every turn of the loop
+/// passes it, so a lane whose count has reached the limit there takes the
+/// way out, as a `break` would, along an edge the program already has.
+fn limit_exits(st: &Structured, ir_index: &[usize]) -> HashMap<usize, (usize, bool)> {
+    let mut exits = HashMap::new();
+    let Some(g) = LaneGraph::new(st) else {
+        return exits;
+    };
+    let back = |from: usize, to: usize| ir_index[to] <= ir_index[from];
+    for &latch in &g.order {
+        let LaneExit::Jump(header) = st.exits[latch] else {
+            continue;
+        };
+        if !back(latch, header) {
+            continue;
+        }
+        // The loop: the header and what reaches the latch without it.
+        let n = st.exits.len();
+        let mut body = vec![false; n];
+        body[header] = true;
+        let mut todo = vec![latch];
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &b in &g.order {
+            for &t in &g.succ[b] {
+                preds[t].push(b);
+            }
+        }
+        while let Some(b) = todo.pop() {
+            if !body[b] {
+                body[b] = true;
+                todo.extend(&preds[b]);
+            }
+        }
+        let way_out = g.order.iter().copied().find_map(|e| {
+            let LaneExit::Branch { taken, not_taken, .. } = st.exits[e] else {
+                return None;
+            };
+            let fits = body[e]
+                && g.dominates(header, e)
+                && g.dominates(e, latch)
+                && body[taken] != body[not_taken]
+                && !back(e, taken)
+                && !back(e, not_taken);
+            fits.then_some((e, !body[taken]))
+        });
+        if let Some(out) = way_out {
+            exits.insert(latch, out);
+        }
+    }
+    exits
+}
+
 /// Mesh emulation: where the compute form takes its counts from, and where
 /// the group meets (a group barrier) so that every thread reads the counts
 /// the allocation request sent: the IR block and the instruction the
@@ -360,7 +542,7 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 /// null primitive and exports them in a branch of its own; then the group
 /// merges (a title barrier), and the exports follow. The host keeps the
 /// counts in shared memory, starting at the slot counts. The graph is the
-/// lane's (`Structured::exits`), the one the host program branches by.
+/// lane's ([`LaneGraph`]), the one the host program branches by.
 ///
 /// A meeting is a block every thread runs exactly once: it post-dominates
 /// the entry (no thread leaves the program before it) and lies on no cycle.
@@ -372,19 +554,21 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 /// such block.
 ///
 /// Loops: one whose back edge is a branch leaves through its exit at the
-/// iteration limit (`count_iteration`), so it still reaches the meeting;
-/// one closed by a plain jump is left from the program at the limit
-/// (`abort_block`) and keeps the slot counts if the meeting can follow it.
-/// The request itself on a cycle (sent again and again) keeps them too, as
-/// do several requests and an indirect exit.
+/// iteration limit (`count_iteration`), so it still reaches the meeting, as
+/// does one closed by a plain jump that has an exit of its own for the
+/// limit ([`limit_exits`], `limit_exit`). Any other loop closed by a plain
+/// jump is left from the program at the limit (`abort_block`) and keeps the
+/// slot counts if the meeting can follow it. The request itself on a cycle
+/// (sent again and again) keeps them too, as do several requests and an
+/// indirect exit.
 fn count_meeting(
     p: &Program,
     st: &Structured,
     alloc: &[usize],
     ir_index: &[usize],
+    limit_exits: &HashMap<usize, (usize, bool)>,
 ) -> (super::mesh_emu::EmuCounts, Option<(usize, usize)>) {
     use super::mesh_emu::EmuCounts::{Declared, Fallback, Runtime};
-    let n = p.blocks.len();
     let is_request = |i: &Inst| {
         i.name() == "s_sendmsg" && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
     };
@@ -392,124 +576,44 @@ fn count_meeting(
     let &[a] = alloc else {
         return if alloc.is_empty() { (Declared, None) } else { (Fallback(0), None) };
     };
-    if st.exits.len() != n || st.exits.contains(&LaneExit::Indirect) {
+    if st.exits.len() != p.blocks.len() {
         return (Fallback(2), None);
     }
-    let succ: Vec<Vec<usize>> = st
-        .exits
-        .iter()
-        .map(|e| match *e {
-            LaneExit::Jump(t) => vec![t],
-            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
-            LaneExit::End | LaneExit::Indirect => Vec::new(),
-        })
-        .collect();
-    // Reverse postorder of the lane's graph from the entry (block 0).
-    let mut order = Vec::with_capacity(n);
-    let mut seen = vec![false; n];
-    let mut stack = vec![(0usize, 0usize)];
-    seen[0] = true;
-    while let Some(&mut (b, ref mut next)) = stack.last_mut() {
-        if let Some(&t) = succ[b].get(*next) {
-            *next += 1;
-            if !seen[t] {
-                seen[t] = true;
-                stack.push((t, 0));
-            }
-        } else {
-            order.push(b);
-            stack.pop();
-        }
-    }
-    order.reverse();
+    let Some(g) = LaneGraph::new(st) else {
+        return (Fallback(2), None);
+    };
     let exports: Vec<usize> =
-        order.iter().copied().filter(|&b| p.blocks[b].insts.iter().any(is_export)).collect();
-    if !seen[a] || exports.is_empty() {
+        g.order.iter().copied().filter(|&b| p.blocks[b].insts.iter().any(is_export)).collect();
+    if !g.order.contains(&a) || exports.is_empty() {
         return (Declared, None);
     }
     let requests: Vec<usize> = (0..p.blocks[a].insts.len()).filter(|&i| is_request(&p.blocks[a].insts[i])).collect();
     let &[request] = &requests[..] else {
         return (Fallback(0), None);
     };
-    // Blocks reachable from each block (itself only by a cycle), as bitsets.
-    let words = n.div_ceil(64);
-    let bit = |s: &[u64], b: usize| s[b / 64] >> (b % 64) & 1 == 1;
-    let reach: Vec<Vec<u64>> = (0..n)
-        .map(|b| {
-            let mut r = vec![0u64; words];
-            let mut todo = succ[b].clone();
-            while let Some(t) = todo.pop() {
-                if !bit(&r, t) {
-                    r[t / 64] |= 1 << (t % 64);
-                    todo.extend(&succ[t]);
-                }
-            }
-            r
-        })
-        .collect();
-    let cyclic = |b: usize| bit(&reach[b], b);
     // Every block must reach an end: a cycle with no way out would hold its
     // lanes from the meeting for ever.
-    let ends: Vec<usize> = order.iter().copied().filter(|&b| succ[b].is_empty()).collect();
-    if order.iter().any(|&b| !ends.iter().any(|&e| e == b || bit(&reach[b], e))) || cyclic(a) {
+    let ends: Vec<usize> = g.order.iter().copied().filter(|&b| g.succ[b].is_empty()).collect();
+    if g.order.iter().any(|&b| !ends.iter().any(|&e| e == b || g.reaches(b, e))) || g.cyclic(a) {
         return (Fallback(1), None);
     }
-    // Post-dominators (a virtual exit after every end) and dominators, to a
-    // fixed point over the cycles.
-    let full = {
-        let mut v = vec![0u64; words];
-        for &b in &order {
-            v[b / 64] |= 1 << (b % 64);
-        }
-        v
-    };
-    let solve = |edges: &dyn Fn(usize) -> Vec<usize>, walk: &[usize]| {
-        let mut sets: Vec<Vec<u64>> = vec![full.clone(); n];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in walk {
-                let from = edges(b);
-                let mut v = if from.is_empty() { vec![0u64; words] } else { full.clone() };
-                for &t in &from {
-                    for w in 0..words {
-                        v[w] &= sets[t][w];
-                    }
-                }
-                v[b / 64] |= 1 << (b % 64);
-                if v != sets[b] {
-                    sets[b] = v;
-                    changed = true;
-                }
-            }
-        }
-        sets
-    };
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for &b in &order {
-        for &t in &succ[b] {
-            preds[t].push(b);
-        }
-    }
-    let backwards: Vec<usize> = order.iter().rev().copied().collect();
-    let pdom = solve(&|b| succ[b].clone(), &backwards);
-    let dom = solve(&|b| preds[b].clone(), &order);
-    let entry = order[0];
+    let entry = g.order[0];
     let meets = |m: usize| {
-        !cyclic(m)
-            && bit(&pdom[entry], m)
-            && bit(&pdom[a], m)
-            && exports.iter().all(|&e| bit(&dom[e], m) || bit(&dom[e], a))
+        !g.cyclic(m)
+            && g.post_dominates(m, entry)
+            && g.post_dominates(m, a)
+            && exports.iter().all(|&e| g.dominates(m, e) || g.dominates(a, e))
     };
-    let Some(m) = order.iter().copied().find(|&m| meets(m)) else {
+    let Some(m) = g.order.iter().copied().find(|&m| meets(m)) else {
         return (Fallback(3), None);
     };
-    // A loop closed by a plain jump that the meeting can follow: a lane cut
-    // out of it at the limit leaves the program without meeting. Back edges
-    // as the lowering counts them (`exit`): to a block no later in the IR's
-    // reverse postorder (`ir_index`).
-    let cut_out = order.iter().any(|&b| {
-        matches!(st.exits[b], LaneExit::Jump(t) if ir_index[t] <= ir_index[b] && bit(&reach[b], m))
+    // A loop closed by a plain jump, with no exit of its own for the limit,
+    // that the meeting can follow: a lane cut out of it at the limit leaves
+    // the program without meeting. Back edges as the lowering counts them
+    // (`exit`): to a block no later in the IR's reverse postorder.
+    let cut_out = g.order.iter().any(|&b| {
+        matches!(st.exits[b], LaneExit::Jump(t) if ir_index[t] <= ir_index[b] && g.reaches(b, m))
+            && !limit_exits.contains_key(&b)
     });
     if cut_out {
         return (Fallback(1), None);
@@ -1621,6 +1725,7 @@ impl<'a> Lower<'a> {
         };
         let mut no_barrier = HashSet::new();
         let (mut count_meeting, mut emu_counts) = (None, super::mesh_emu::EmuCounts::Declared);
+        let mut limit_exits = HashMap::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.mesh_emu = x.mesh_emu;
             s.prims = x.prims.clone();
@@ -1666,7 +1771,8 @@ impl<'a> Lower<'a> {
                 }
             }
             if x.mesh_emu {
-                (emu_counts, count_meeting) = self::count_meeting(p, x.st, &alloc, &index);
+                limit_exits = self::limit_exits(x.st, &index);
+                (emu_counts, count_meeting) = self::count_meeting(p, x.st, &alloc, &index, &limit_exits);
             }
         }
         LAST_WAVES.set(Some((
@@ -1768,6 +1874,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            limit_exits,
         }
     }
 
@@ -10986,6 +11093,13 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t)
+                if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] && self.limit_exits.contains_key(&b) =>
+            {
+                // The loop leaves at the limit by its own exit (`limit_exit`).
+                let _ = self.count_iteration(t, pred::IULT);
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -11033,6 +11147,7 @@ impl<'a> Lower<'a> {
                 } else {
                     cond
                 };
+                let cond = self.limit_exit(b, cond);
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
@@ -11095,12 +11210,7 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        let limit = self.iteration_limit();
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
@@ -11110,6 +11220,55 @@ impl<'a> Lower<'a> {
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
+    }
+
+    /// The iteration limit of this program's loops ([`LOOP_LIMIT`] or the
+    /// switch's).
+    fn iteration_limit(&self) -> u32 {
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        }
+    }
+
+    /// The branch condition `cond` of IR block `b` where `b` is a loop's
+    /// exit for the iteration limit ([`limit_exits`]): its way out is also
+    /// taken once the loop's count (its header's, the turns so far) has
+    /// reached the limit. (An `and` with the count below it, not an `xor`,
+    /// for the not-taken side.)
+    fn limit_exit(&mut self, b: usize, cond: V) -> V {
+        let mut headers: Vec<(usize, bool)> = self
+            .limit_exits
+            .iter()
+            .filter(|&(_, &(e, _))| e == b)
+            .map(|(&latch, &(_, out))| match self.x.st.exits[latch] {
+                LaneExit::Jump(t) => (t, out),
+                _ => unreachable!("a latch is a jump"),
+            })
+            .collect();
+        headers.sort_unstable();
+        headers.dedup();
+        let mut cond = cond;
+        for (t, out) in headers {
+            let Some(&(phi, _)) = self.counters.get(&t) else {
+                continue;
+            };
+            let limit = self.iteration_limit();
+            let limit = self.s.m.i32(limit);
+            let c = self.cur;
+            if out {
+                let over = self.s.m.cmp(c, pred::IUGE, phi, limit);
+                self.s.m.tag(over, Tag::Counter);
+                cond = self.s.m.bin(c, Bin::Or, cond, over);
+            } else {
+                let under = self.s.m.cmp(c, pred::IULT, phi, limit);
+                self.s.m.tag(under, Tag::Counter);
+                cond = self.s.m.bin(c, Bin::And, cond, under);
+            }
+        }
+        cond
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

@@ -775,7 +775,9 @@ fn emulated_mesh_counts_come_from_the_allocation_request() {
     // empty branch of its own, a merge with barriers), with a loop before it.
     let title = |m0: u32, t: Title| Variant { alloc: Some(m0), title: Some(t), ..Default::default() };
     let looped = Title { loop_branch: true, ..Default::default() };
-    let titled: [(&str, Variant, &Image); 4] = [
+    let jumped = Title { loop_jump: true, ..Default::default() };
+    let titled: [(&str, Variant, &Image); 5] = [
+        ("title-shaped after a loop closed by a plain jump, 1 triangle", title(4 | 1 << 12, jumped), &one),
         ("title-shaped, 1 triangle", title(4 | 1 << 12, Title::default()), &one),
         ("title-shaped, no vertices", title(0, Title::default()), &none),
         ("title-shaped after a loop, 3 vertices", title(3 | 2 << 12, looped), &one),
