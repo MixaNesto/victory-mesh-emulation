@@ -12,7 +12,7 @@ use crate::ShaderError;
 use crate::dxbc::{Container, FourCC};
 
 use super::host::{Draw, EmuPass, Host, Root};
-use super::mesh_emu_sample::{MESH, Variant, mesh, mesh_of, pixel, pixel_words, variant, words};
+use super::mesh_emu_sample::{MESH, Title, Variant, mesh, mesh_of, pixel, pixel_words, variant, words};
 use super::{mesh_emu_vs, validator};
 
 /// The program kind of a container's `DXIL` part (1 vertex, 5 compute,
@@ -397,6 +397,129 @@ fn the_allocation_request_counts_cut_the_draw() {
             None => MESH.to_vec(),
         };
         let what = format!("M0 {m0:x?}, lane 0 alone {lane0}");
+        same_image(&what, |h| emulated_image(h, &code, Some(DIRTY)), &warp, expected);
+    }
+}
+
+/// [`MESH`] with the request `m0` placed as the title's compiler places it.
+fn title(m0: u32, t: Title) -> Vec<u32> {
+    variant(Variant {
+        alloc: Some(m0),
+        title: Some(t),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn the_title_shaped_variants_are_what_they_say() {
+    let text: Vec<String> = crate::gfx10::decode(&words(&title(
+        0,
+        Title {
+            loop_branch: true,
+            end_when_empty: true,
+            ..Default::default()
+        },
+    )))
+    .unwrap()
+    .iter()
+    .map(|i| i.text(false))
+    .collect();
+    let expected = [
+        "s_mov_b32 s8, 0",
+        "s_add_u32 s8, s8, 1",
+        "s_cmp_lt_u32 s8, 3",
+        "s_cbranch_scc1 label_0004",
+        "v_mbcnt_lo_u32_b32 v1, -1, 0",
+        "s_mov_b32 s5, exec_lo",
+        "s_mov_b32 s6, lit(0x00000000)",
+        "v_cmpx_eq_u32 exec_lo, 0, v1",
+        "s_cbranch_execz label_0060",
+        "s_mov_b32 m0, s6",
+        "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ, GS_OP_NOP, 0)",
+        "s_and_b32 s7, s6, lit(0x00000fff)",
+        "s_cmp_eq_u32 s7, 0",
+        "s_cbranch_scc0 label_0060",
+        "s_barrier",
+        "v_mov_b32 v14, lit(0x80000000)",
+        "exp pos0, off, off, off, off done",
+        "exp prim, v14, off, off, off done",
+        "s_mov_b32 exec_lo, s5",
+        "s_barrier",
+        "s_and_b32 s9, s6, lit(0x00000fff)",
+        "s_cmp_eq_u32 s9, 0",
+    ];
+    assert_eq!(text[..expected.len()], expected, "{text:#?}");
+    // The early end goes to the program's last word.
+    let end = &text[expected.len()];
+    let last = words(&title(0, Title { loop_branch: true, end_when_empty: true, ..Default::default() })).len() - 4;
+    assert_eq!(*end, format!("s_cbranch_scc1 label_{last:04X}"), "{text:#?}");
+    assert_eq!(text.last().map(String::as_str), Some("s_endpgm"));
+    let jump: Vec<String> = crate::gfx10::decode(&words(&title(0, Title { loop_jump: true, leave: true, ..Default::default() })))
+        .unwrap()
+        .iter()
+        .map(|i| i.text(false))
+        .collect();
+    let expected = [
+        "s_mov_b32 s8, 0",
+        "s_add_u32 s8, s8, 1",
+        "s_cmp_ge_u32 s8, 3",
+        "s_cbranch_scc1 label_0014",
+        "s_branch label_0004",
+    ];
+    assert_eq!(jump[..expected.len()], expected, "{jump:#?}");
+    assert!(jump.windows(2).any(|w| w[0] == "s_barrier" && w[1] == "s_endpgm"), "{jump:#?}");
+}
+
+#[test]
+fn title_shaped_requests_set_the_counts() {
+    use super::EmuCounts;
+    let counts = |t: Title| mesh_of(&title(4 | 1 << 12, t), true, false).unwrap().mesh_emu.unwrap().counts;
+    let plain = Title::default();
+    let looped = Title { loop_branch: true, ..plain };
+    let ends = Title { end_when_empty: true, ..plain };
+    // Lane 0's own exports in the empty branch come after its request; the
+    // merge is the meeting.
+    for t in [plain, looped, ends, Title { loop_branch: true, end_when_empty: true, ..plain }] {
+        assert_eq!(counts(t), EmuCounts::Runtime, "{t:?}");
+        validate(&format!("cs ({t:?})"), &mesh_of(&title(4 | 1 << 12, t), true, false).unwrap().dxil);
+    }
+    // A loop closed by a plain jump before the merge: a lane cut out of it
+    // at the iteration limit leaves the program, so no meeting is safe.
+    assert_eq!(counts(Title { loop_jump: true, ..plain }), EmuCounts::Fallback(1));
+    // Lane 0 leaves in the empty branch: no block every thread reaches.
+    assert_eq!(counts(Title { leave: true, ..plain }), EmuCounts::Fallback(3));
+}
+
+#[test]
+fn title_shaped_request_counts_cut_the_draw() {
+    let Ok(warp) = Host::new(true) else {
+        eprintln!("no WARP device with SM 6.6; skipped");
+        return;
+    };
+    let full = mesh_image(&warp, MESH);
+    let one = mesh_image(&warp, &variant(Variant { one: true, ..Default::default() }));
+    let none = vec![[0.0; 4]; full.len()];
+    let plain = Title::default();
+    let looped = Title { loop_branch: true, ..plain };
+    let ends = Title { end_when_empty: true, ..plain };
+    // Each on a slot buffer of DIRTY dwords: a vertex slot or a triangle
+    // past the counts would show.
+    let cases: [(u32, Title, &[[f32; 4]]); 9] = [
+        (4 | 2 << 12, plain, &full),
+        (4 | 1 << 12, plain, &one),
+        (3 | 2 << 12, plain, &one),
+        // No vertices: lane 0 sends a null triangle, nothing is drawn.
+        (0, plain, &none),
+        (4 | 1 << 12, looped, &one),
+        (4 | 2 << 12, looped, &full),
+        (0, ends, &none),
+        (4 | 1 << 12, ends, &one),
+        // The slot counts (a plain-jump loop: the fallback) draw it all.
+        (4 | 1 << 12, Title { loop_jump: true, ..plain }, &full),
+    ];
+    for (m0, t, expected) in cases {
+        let code = title(m0, t);
+        let what = format!("title-shaped M0 {m0:#x}, {t:?}");
         same_image(&what, |h| emulated_image(h, &code, Some(DIRTY)), &warp, expected);
     }
 }

@@ -105,7 +105,7 @@ pub enum EmuCounts {
 /// allocation request ([`EmuCounts::Fallback`]).
 pub const EMU_COUNT_FALLBACKS: [&str; 5] = [
     "several allocation requests",
-    "a loop (a lane cut out of it would never reach the group's meeting)",
+    "a loop before the meeting that a lane can leave the program from (closed by a plain jump: cut out at the iteration limit), around the request, or with no way out",
     "an indirect exit",
     "no point every thread reaches between the allocation request and the exports",
     "an allocation request whose M0 is not known",

@@ -58,6 +58,111 @@ pub struct Variant {
     /// region, the others waiting at its end).
     pub alloc: Option<u32>,
     pub lane0: bool,
+    /// With `alloc`, the request as the title's compiler places it instead
+    /// (`lane0` aside): see [`Title`].
+    pub title: Option<Title>,
+}
+
+/// The request as the title's mesh programs send it: lane 0 of the group
+/// (`v_cmpx_eq_u32` on its index, `s_cbranch_execz` past it) sends it and,
+/// when the vertex count is 0, exports an off position and a null primitive
+/// in a branch of its own, behind a barrier; the group merges (EXEC back, a
+/// barrier) and the program goes on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Title {
+    /// A loop before it all, closed by a branch on its count (three turns).
+    pub loop_branch: bool,
+    /// A loop before it all, closed by a plain jump and left by a branch.
+    pub loop_jump: bool,
+    /// Lane 0 ends the program in the empty branch (`s_endpgm`) instead of
+    /// exporting: it never reaches the merge.
+    pub leave: bool,
+    /// After the merge, the whole group ends the program when the vertex
+    /// count is 0.
+    pub end_when_empty: bool,
+}
+
+/// Words with branches to labels: `branch(op, label)` is patched to
+/// `label`'s word once every label is placed.
+#[derive(Default)]
+struct Code {
+    w: Vec<u32>,
+    labels: Vec<usize>,
+    fix: Vec<(usize, usize)>,
+}
+
+impl Code {
+    fn label(&mut self) -> usize {
+        self.labels.push(usize::MAX);
+        self.labels.len() - 1
+    }
+    fn place(&mut self, l: usize) {
+        self.labels[l] = self.w.len();
+    }
+    fn branch(&mut self, sopp: u32, l: usize) {
+        self.fix.push((self.w.len(), l));
+        self.w.push(sopp);
+    }
+    fn done(mut self) -> Vec<u32> {
+        for (at, l) in self.fix {
+            let to = self.labels[l] as i64 - (at as i64 + 1);
+            self.w[at] |= (to as u32) & 0xFFFF;
+        }
+        self.w
+    }
+}
+
+/// The words before [`MESH`] for request `m0` placed as `t` says, and the
+/// label of the end (for a branch to the program's last word).
+fn title_request(m0: u32, t: Title) -> Code {
+    let mut c = Code::default();
+    if t.loop_branch || t.loop_jump {
+        let top = c.label();
+        let out = c.label();
+        c.w.push(0xBE88_0380); // s_mov_b32 s8, 0
+        c.place(top);
+        c.w.push(0x8008_8108); // s_add_u32 s8, s8, 1
+        if t.loop_jump {
+            c.w.push(0xBF09_8308); // s_cmp_ge_u32 s8, 3
+            c.branch(0xBF85_0000, out); // s_cbranch_scc1 out
+            c.branch(0xBF82_0000, top); // s_branch top
+        } else {
+            c.w.push(0xBF0A_8308); // s_cmp_lt_u32 s8, 3
+            c.branch(0xBF85_0000, top); // s_cbranch_scc1 top
+        }
+        c.place(out);
+    }
+    let merge = c.label();
+    c.w.extend([
+        0xD765_0001, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xBE85_037E, // s_mov_b32 s5, exec_lo
+        0xBE86_03FF, m0, // s_mov_b32 s6, <m0>
+        0x7DA4_0280, // v_cmpx_eq_u32 exec_lo, 0, v1
+    ]);
+    c.branch(0xBF88_0000, merge); // s_cbranch_execz merge
+    c.w.extend([
+        0xBEFC_0306, // s_mov_b32 m0, s6
+        0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+        0x8707_FF06, 0x0000_0FFF, // s_and_b32 s7, s6, 0xfff
+        0xBF06_8007, // s_cmp_eq_u32 s7, 0
+    ]);
+    c.branch(0xBF84_0000, merge); // s_cbranch_scc0 merge
+    c.w.push(0xBF8A_0000); // s_barrier
+    if t.leave {
+        c.w.push(0xBF81_0000); // s_endpgm
+    } else {
+        c.w.extend([
+            0x7E1C_02FF, 0x8000_0000, // v_mov_b32 v14, 0x80000000
+            0xF800_08C0, 0x0000_0000, // exp pos0 off, off, off, off done
+            0xF800_0941, 0x0000_000E, // exp prim v14 done
+        ]);
+    }
+    c.place(merge);
+    c.w.extend([
+        0xBEFE_0305, // s_mov_b32 exec_lo, s5
+        0xBF8A_0000, // s_barrier
+    ]);
+    c
 }
 
 /// [`MESH`] changed as `v` says.
@@ -73,6 +178,21 @@ pub fn variant(v: Variant) -> Vec<u32> {
     if v.one {
         let at = w.iter().position(|&x| x & !edges == 0x0020_0C01).expect("lane 1's triangle");
         w[at] = 0x8000_0000;
+    }
+    if let (Some(m0), Some(t)) = (v.alloc, v.title) {
+        let mut c = title_request(m0, t);
+        if t.end_when_empty {
+            let end = c.label();
+            c.w.extend([
+                0x8709_FF06, 0x0000_0FFF, // s_and_b32 s9, s6, 0xfff
+                0xBF06_8009, // s_cmp_eq_u32 s9, 0
+            ]);
+            c.branch(0xBF85_0000, end); // s_cbranch_scc1 end (the last word)
+            let at = c.w.len() + w.len() - 1;
+            c.labels[end] = at;
+        }
+        c.w.extend(w);
+        return c.done();
     }
     if let Some(m0) = v.alloc {
         let request = [
