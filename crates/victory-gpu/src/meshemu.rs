@@ -418,8 +418,12 @@ pub(crate) fn record_poison(list: &crate::host::HostList, ring: &Ring, (at, byte
     }
 }
 
-/// The slot ring's default size in MiB.
-pub(crate) const DEFAULT_MB: u64 = 256;
+/// The slot ring's default size in MiB: 384 blocks. A long session of
+/// gameplay (2026-12-07, run 5) held at most 264 blocks (528 MiB, single
+/// blocks and 4-block indirect spans together) with 0 draws dropped for want
+/// of ring room; this leaves about 45% above that, and is under a tenth of
+/// an 8 GiB card.
+pub(crate) const DEFAULT_MB: u64 = 768;
 
 /// Bytes of the ring a list holds: one block. Its largest group (256
 /// vertices of 32 rows and 256 triangles) is 131 KiB.
@@ -438,8 +442,11 @@ pub(crate) fn ring_bytes() -> u64 {
     })
 }
 
-/// The indirect span's default size in MiB.
-pub(crate) const DEFAULT_INDIRECT_MB: u64 = 32;
+/// The indirect span's default size in MiB: 4 blocks, what run 5 ran with
+/// (685 of 10.3 million indirect records cut by the clamp, none of them
+/// dropped). A list holds its span until it is reset, so a larger one
+/// costs ring room in every list that draws indirectly.
+pub(crate) const DEFAULT_INDIRECT_MB: u64 = 8;
 
 /// `VICTORY_MESH_EMU_INDIRECT_MB`, read once: the blocks of a list's span
 /// for indirect mesh dispatches.
@@ -697,8 +704,9 @@ mod tests {
 
     #[test]
     fn the_span_size_reads_its_values() {
-        let ring = DEFAULT_MB << 20;
-        assert_eq!(parse_span(None, ring), (DEFAULT_INDIRECT_MB << 20) as u32 / BLOCK as u32);
+        assert_eq!(parse_span(None, DEFAULT_MB << 20), (DEFAULT_INDIRECT_MB << 20) as u32 / BLOCK as u32);
+        assert_eq!((DEFAULT_MB, DEFAULT_INDIRECT_MB), (768, 8), "the defaults run 5 measured");
+        let ring = 256 << 20;
         assert_eq!(parse_span(Some("16"), ring), 8);
         assert_eq!(parse_span(Some("1"), ring), 1, "at least a block");
         assert_eq!(parse_span(Some("5"), ring), 2, "whole blocks");
