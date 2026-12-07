@@ -12,7 +12,7 @@ use crate::ShaderError;
 use crate::dxbc::{Container, FourCC};
 
 use super::host::{Draw, EmuPass, Host, Root};
-use super::mesh_emu_sample::{MESH, mesh, pixel, pixel_words, words};
+use super::mesh_emu_sample::{MESH, Variant, mesh, mesh_of, pixel, pixel_words, variant, words};
 use super::{mesh_emu_vs, validator};
 
 /// The program kind of a container's `DXIL` part (1 vertex, 5 compute,
@@ -71,6 +71,38 @@ fn the_programs_are_what_they_say() {
     let ps = text(&pixel_words());
     assert!(ps[0].starts_with("v_interp_p1_f32 v2, v0, attr0.x"), "{ps:#?}");
     assert!(ps[7].starts_with("v_interp_p2_f32 v5, v1, attr0.w"), "{ps:#?}");
+}
+
+#[test]
+fn the_variants_are_what_they_say() {
+    let text = |w: &[u32]| -> Vec<String> {
+        crate::gfx10::decode(&words(w))
+            .unwrap()
+            .iter()
+            .map(|i| i.text(false))
+            .collect()
+    };
+    let lane0 = text(&variant(Variant {
+        edges: true,
+        alloc: Some(3 | 1 << 12),
+        lane0: true,
+        ..Default::default()
+    }));
+    let expected = [
+        "v_mbcnt_lo_u32_b32 v1, -1, 0",
+        "v_cmp_eq_u32 vcc_lo, 0, v1",
+        "s_and_saveexec_b32 s4, vcc_lo",
+        "s_cbranch_execz label_0020",
+        "s_mov_b32 m0, lit(0x00001003)",
+        "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ, GS_OP_NOP, 0)",
+        "s_or_b32 exec_lo, exec_lo, s4",
+    ];
+    assert_eq!(lane0[..expected.len()], expected, "{lane0:#?}");
+    assert!(lane0.iter().any(|t| t.contains("0x20280600")), "{lane0:#?}");
+    assert!(lane0.iter().any(|t| t.contains("0x20280e01")), "{lane0:#?}");
+    let one = text(&variant(Variant { one: true, ..Default::default() }));
+    assert!(!one.iter().any(|t| t.contains("0x00200c01")), "{one:#?}");
+    assert!(one.iter().any(|t| t.contains("0x00200400")), "{one:#?}");
 }
 
 #[test]
@@ -180,6 +212,7 @@ fn the_compute_form_draws_as_the_mesh_form() {
             gfx_param: p.gfx_param,
             max_groups,
             part: 2,
+            dirty: None,
         };
         host.draw_with(&p.gfx_root, &p.gfx_pso, &draw(5), Some(&pass))
     };
@@ -221,5 +254,149 @@ fn the_compute_form_draws_as_the_mesh_form() {
             assert!(worst.0 <= 1.0 / 255.0, "hardware: {worst:?}");
         }
         Err(e) => eprintln!("no hardware device ({e}); hardware comparison skipped"),
+    }
+}
+
+/// The draw of `groups` mesh groups into a 32 x 32 target.
+fn groups_draw(groups: u32) -> Draw<'static> {
+    Draw {
+        roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
+        textures: &[],
+        samplers: &[],
+        vertices: &[],
+        stride: 0,
+        size: (32, 32),
+        mesh_groups: groups,
+    }
+}
+
+/// The image of `code`'s mesh form on `warp`, four groups.
+fn mesh_image(warp: &Host, code: &[u32]) -> Vec<[f32; 4]> {
+    let ms = mesh_of(code, false, false).unwrap();
+    let (root, pso) = warp.mesh_pipeline(&ms, &pixel()).unwrap();
+    warp.draw(&root, &pso, &groups_draw(4)).unwrap()
+}
+
+/// The image of `code`'s compute form on `host`, four groups in parts of
+/// two, the slot buffer starting with `dirty` in every dword.
+fn emulated_image(host: &Host, code: &[u32], dirty: Option<u32>) -> Vec<[f32; 4]> {
+    let cs = mesh_of(code, true, false).unwrap();
+    let emu = cs.mesh_emu.clone().unwrap();
+    let vs = mesh_emu_vs(&emu).unwrap();
+    let p = host.mesh_emu_pipelines(&cs, &vs, &pixel()).unwrap();
+    let pass = EmuPass {
+        emu: &emu,
+        cs_root: &p.cs_root,
+        cs: &p.cs_pso,
+        cs_param: p.cs_param,
+        gfx_param: p.gfx_param,
+        max_groups: 4,
+        part: 2,
+        dirty,
+    };
+    host.draw_with(&p.gfx_root, &p.gfx_pso, &groups_draw(4), Some(&pass)).unwrap()
+}
+
+/// `ours` against `theirs` on WARP (texel for texel) and on a hardware
+/// device (within one 8-bit step: another rasterizer), if there is one.
+fn same_image(what: &str, ours: impl Fn(&Host) -> Vec<[f32; 4]>, warp: &Host, theirs: &[[f32; 4]]) {
+    let (worst, _) = compare(&ours(warp), theirs);
+    assert!(worst.0 == 0.0, "{what}, WARP: {worst:?}");
+    match Host::new(false) {
+        Ok(hw) => {
+            let (worst, _) = compare(&ours(&hw), theirs);
+            assert!(worst.0 <= 1.0 / 255.0, "{what}, hardware: {worst:?}");
+        }
+        Err(e) => eprintln!("no hardware device ({e}); {what}: hardware comparison skipped"),
+    }
+}
+
+/// A dword that, read as a vertex, is the point (1, 1, 1, 1): on the
+/// target, so a triangle naming a slot nothing wrote shows.
+const DIRTY: u32 = 0x3F80_0000;
+
+#[test]
+fn edge_flags_are_not_indices() {
+    // Bits 9, 19 and 29 of `exp prim` are edge flags: with a 10-bit mask
+    // the indices read 512 and more, and both triangles were culled.
+    let edges = variant(Variant {
+        edges: true,
+        ..Default::default()
+    });
+    let cs = mesh_of(&edges, true, false).unwrap();
+    validate("cs (edge flags)", &cs.dxil);
+    let Ok(warp) = Host::new(true) else {
+        eprintln!("no WARP device with SM 6.6; skipped");
+        return;
+    };
+    let plain = mesh_image(&warp, MESH);
+    let (_, drawn) = compare(&plain, &plain);
+    assert!(drawn > 32 * 32 / 2, "the mesh form drew {drawn} texels");
+    assert_eq!(mesh_image(&warp, &edges), plain, "the mesh form with edge flags");
+    same_image("the compute form with edge flags", |h| emulated_image(h, &edges, Some(DIRTY)), &warp, &plain);
+}
+
+#[test]
+fn the_allocation_request_sets_the_counts() {
+    use super::EmuCounts;
+    let alloc = |m0: u32, lane0: bool| {
+        variant(Variant {
+            alloc: Some(m0),
+            lane0,
+            ..Default::default()
+        })
+    };
+    let counts = |code: &[u32]| mesh_of(code, true, false).unwrap().mesh_emu.unwrap().counts;
+    assert_eq!(counts(MESH), EmuCounts::Declared);
+    for lane0 in [false, true] {
+        let code = alloc(4 | 1 << 12, lane0);
+        assert_eq!(counts(&code), EmuCounts::Runtime, "lane0 {lane0}");
+        validate("cs (allocation request)", &mesh_of(&code, true, false).unwrap().dxil);
+    }
+    // Two requests: the slot counts.
+    let mut twice = alloc(4 | 2 << 12, false);
+    twice.splice(0..0, [0xBEFC_03FF, 4 | 2 << 12, 0xBF90_0009]);
+    assert_eq!(counts(&twice), EmuCounts::Fallback(0));
+    // The mesh form keeps its declared counts.
+    assert!(mesh_of(&alloc(4 | 1 << 12, true), false, false).unwrap().mesh_emu.is_none());
+}
+
+#[test]
+fn the_allocation_request_counts_cut_the_draw() {
+    let Ok(warp) = Host::new(true) else {
+        eprintln!("no WARP device with SM 6.6; skipped");
+        return;
+    };
+    let full = mesh_image(&warp, MESH);
+    let one = mesh_image(&warp, &variant(Variant { one: true, ..Default::default() }));
+    let none = vec![[0.0; 4]; full.len()];
+    assert_ne!(full, one);
+    assert_ne!(one, none);
+    // (M0, sent by lane 0 alone, the image), each on a slot buffer of
+    // DIRTY dwords: a vertex slot or a triangle past the counts would show.
+    let cases: [(Option<u32>, bool, &[[f32; 4]]); 7] = [
+        (None, false, &full),
+        // 1 triangle: lane 1's is past the count.
+        (Some(4 | 1 << 12), false, &one),
+        (Some(4 | 1 << 12), true, &one),
+        // 3 vertices: lane 1's triangle names vertex 3.
+        (Some(3 | 2 << 12), true, &one),
+        // 2 vertices: both triangles name vertex 2 or 3.
+        (Some(2 | 2 << 12), true, &none),
+        (Some(4 | 2 << 12), true, &full),
+        // Past the slot counts: clamped to them.
+        (Some(0xFFF | 0xFFF << 12), false, &full),
+    ];
+    for (m0, lane0, expected) in cases {
+        let code = match m0 {
+            Some(m0) => variant(Variant {
+                alloc: Some(m0),
+                lane0,
+                ..Default::default()
+            }),
+            None => MESH.to_vec(),
+        };
+        let what = format!("M0 {m0:x?}, lane 0 alone {lane0}");
+        same_image(&what, |h| emulated_image(h, &code, Some(DIRTY)), &warp, expected);
     }
 }

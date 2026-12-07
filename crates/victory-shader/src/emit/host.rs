@@ -683,6 +683,9 @@ pub struct EmuPass<'a> {
     pub max_groups: u32,
     /// Groups per Dispatch (`group_base` moves by it).
     pub part: u32,
+    /// The slot buffer starts with this in every dword (a ring block an
+    /// earlier list wrote), not zeros.
+    pub dirty: Option<u32>,
 }
 
 /// A root argument for [`Host::draw`].
@@ -1025,9 +1028,30 @@ impl Host {
                     at.ptr += ((first + n) * view_size) as u64;
                     at
                 };
+                let mut before = D3D12_RESOURCE_STATE_COMMON;
+                if let Some(value) = e.dirty {
+                    let upload = make(
+                        D3D12_HEAP_TYPE_UPLOAD,
+                        &buf_desc(size),
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                    )?;
+                    let mut p = std::ptr::null_mut();
+                    upload.Map(0, None, Some(&mut p)).map_err(err)?;
+                    std::slice::from_raw_parts_mut(p.cast::<u32>(), (size / 4) as usize).fill(value);
+                    upload.Unmap(0, None);
+                    list.ResourceBarrier(&[transition(
+                        &ring,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    list.CopyBufferRegion(&ring, 0, &upload, 0, size);
+                    keep.push(upload);
+                    before = D3D12_RESOURCE_STATE_COPY_DEST;
+                }
                 list.ResourceBarrier(&[transition(
                     &ring,
-                    D3D12_RESOURCE_STATE_COMMON,
+                    before,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
                 list.SetComputeRootSignature(e.cs_root);

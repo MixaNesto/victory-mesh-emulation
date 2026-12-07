@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, MeshEmu, StaticSampler, UserData};
+use victory_shader::emit::{EmuCounts, HostShader, MeshEmu, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -279,6 +279,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
             }
             word(&mut out, e.outputs.len() as u32);
             out.extend(&e.outputs);
+            word(&mut out, e.counts.code());
         }
     }
     out
@@ -357,6 +358,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             primitives: r.word()?,
             vertex_dwords: r.word()?,
             outputs: r.list()?,
+            counts: EmuCounts::from_code(r.word()?)?,
         }),
         _ => return None,
     };
@@ -470,6 +472,7 @@ mod tests {
                 primitives: 126,
                 vertex_dwords: 12,
                 outputs: b"OSG1 bytes".to_vec(),
+                counts: EmuCounts::Fallback(3),
             }),
             ..shader()
         };

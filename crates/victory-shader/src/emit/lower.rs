@@ -236,6 +236,15 @@ struct Lower<'a> {
     emu_group: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh emulation: where the group meets once the allocation request
+    /// has put its counts in shared memory: the IR block and the
+    /// instruction the meeting goes before (`usize::MAX`: just after the
+    /// request, in its block). See [`count_meeting`].
+    count_meeting: Option<(usize, usize)>,
+    /// Mesh emulation: where the counts come from.
+    emu_counts: super::mesh_emu::EmuCounts,
+    /// Mesh emulation: the group's shared `[vertices, triangles]`.
+    counts_global: Option<V>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
@@ -342,6 +351,97 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
+/// Mesh emulation: where the compute form takes its counts from, and where
+/// the group meets (a group barrier) so that every thread reads the counts
+/// the allocation request sent: the IR block and the instruction the
+/// meeting goes before (`usize::MAX`: just after the request, in its block).
+///
+/// The console sends the request from one wave (often from one lane, in a
+/// branch); the host keeps the counts in shared memory, starting at the slot
+/// counts. A meeting needs a block every thread runs (it post-dominates the
+/// entry), that follows the request on every path (it post-dominates the
+/// request's block) and comes before every export (it dominates each export's
+/// block): the request's own block where it is one, else the first such
+/// block. A program with a loop has none (a lane cut out of the loop at its
+/// iteration limit leaves the program and would never arrive), nor one with
+/// several requests: they keep the slot counts.
+fn count_meeting(
+    p: &Program,
+    alloc: &[usize],
+    order: &[usize],
+    index: &[usize],
+    idom: &[usize],
+) -> (super::mesh_emu::EmuCounts, Option<(usize, usize)>) {
+    use super::mesh_emu::EmuCounts::{Declared, Fallback, Runtime};
+    let is_request = |i: &Inst| {
+        i.name() == "s_sendmsg" && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+    };
+    let exports: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|&b| p.blocks[b].insts.iter().any(|i| matches!(i.fields, Fields::Exp { .. })))
+        .collect();
+    let &[a] = alloc else {
+        return if alloc.is_empty() { (Declared, None) } else { (Fallback(0), None) };
+    };
+    if index[a] == usize::MAX || exports.is_empty() {
+        return (Declared, None);
+    }
+    let requests: Vec<usize> = (0..p.blocks[a].insts.len()).filter(|&i| is_request(&p.blocks[a].insts[i])).collect();
+    let &[request] = &requests[..] else {
+        return (Fallback(0), None);
+    };
+    if order.iter().any(|&b| p.blocks[b].exit == Exit::Indirect) {
+        return (Fallback(2), None);
+    }
+    if order
+        .iter()
+        .any(|&b| p.blocks[b].exit.successors().iter().any(|&t| index[t] <= index[b]))
+    {
+        return (Fallback(1), None);
+    }
+    // Post-dominators of the reachable blocks (bitsets; a virtual exit
+    // after every end), in reverse postorder backwards (no loops: one pass).
+    let n = p.blocks.len();
+    let words = n.div_ceil(64);
+    let mut pdom: Vec<Vec<u64>> = vec![vec![0; words]; n];
+    for &b in order.iter().rev() {
+        let succ = p.blocks[b].exit.successors();
+        let mut v = if succ.is_empty() { vec![0; words] } else { vec![u64::MAX; words] };
+        for &t in &succ {
+            for w in 0..words {
+                v[w] &= pdom[t][w];
+            }
+        }
+        v[b / 64] |= 1 << (b % 64);
+        pdom[b] = v;
+    }
+    let post = |d: usize, b: usize| pdom[b][d / 64] >> (d % 64) & 1 == 1;
+    let dominates = |d: usize, mut b: usize| loop {
+        if b == d {
+            break true;
+        }
+        if idom[b] == b || idom[b] == usize::MAX {
+            break false;
+        }
+        b = idom[b];
+    };
+    let entry = order[0];
+    let meets = |m: usize| post(m, entry) && post(m, a) && exports.iter().all(|&e| dominates(m, e));
+    if meets(a) {
+        // An export before the request in its block would read the counts
+        // before they are sent.
+        if p.blocks[a].insts[..request].iter().any(|i| matches!(i.fields, Fields::Exp { .. })) {
+            return (Fallback(3), None);
+        }
+        return (Runtime, Some((a, usize::MAX)));
+    }
+    match order.iter().copied().find(|&m| m != a && meets(m)) {
+        Some(m) => (Runtime, Some((m, 0))),
+        None => (Fallback(3), None),
+    }
+}
+
 /// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
@@ -1438,6 +1538,7 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        let (mut count_meeting, mut emu_counts) = (None, super::mesh_emu::EmuCounts::Declared);
         if let StageIo::Ms(ms) = &x.native.io {
             s.mesh_emu = x.mesh_emu;
             s.prims = x.prims.clone();
@@ -1481,6 +1582,9 @@ impl<'a> Lower<'a> {
                 if ms.lds_bytes == 0 || dominated {
                     no_barrier.insert(b);
                 }
+            }
+            if x.mesh_emu {
+                (emu_counts, count_meeting) = self::count_meeting(p, &alloc, &order, &index, &idom);
             }
         }
         LAST_WAVES.set(Some((
@@ -1551,6 +1655,9 @@ impl<'a> Lower<'a> {
             flat: None,
             emu_group: None,
             no_barrier,
+            count_meeting,
+            emu_counts,
+            counts_global: None,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -2137,6 +2244,9 @@ impl<'a> Lower<'a> {
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
+            if self.count_meeting == Some((b, 0)) {
+                self.group_meeting();
+            }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
                 self.inst(b, i)?;
@@ -2172,6 +2282,7 @@ impl<'a> Lower<'a> {
                     primitives: m.max_primitives,
                     vertex_dwords: self.emu_vertex_dwords(),
                     outputs: super::mesh_emu::outputs_part(&self.s.outputs),
+                    counts: self.emu_counts,
                 };
                 // A compute shader: its outputs are the slots.
                 self.s.outputs.clear();
@@ -4249,7 +4360,80 @@ impl<'a> Lower<'a> {
         let (byte, first) = self.emu_triangle(g, flat);
         self.emu_store(byte, &[first, first, first]);
         self.end_guarded(at, &[]);
+        if self.count_meeting.is_some() {
+            // The counts start at the slot counts (every thread stores the
+            // same), then the group meets: no thread's start overwrites what
+            // the request stores.
+            let arr = self.s.m.array(2, self.s.t.i32);
+            let g = self.s.m.global("mesh_counts", arr, 3);
+            self.counts_global = Some(g);
+            let c = self.cur;
+            for (k, n) in [mesh.max_vertices, mesh.max_primitives].into_iter().enumerate() {
+                let k = self.s.m.i32(k as u32);
+                let at = self.s.m.element(c, g, k);
+                let n = self.s.m.i32(n);
+                self.s.m.store(c, at, n);
+            }
+            self.group_meeting();
+        }
         Ok(())
+    }
+
+    /// Mesh emulation: the group waits for all its threads, its shared
+    /// memory writes seen after.
+    fn group_meeting(&mut self) {
+        let mode = self.s.m.i32(1 | 8);
+        let void = self.s.t.void;
+        self.s
+            .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// Mesh emulation: the allocation request (`s_sendmsg` GS_ALLOC_REQ,
+    /// M0 = vertices | triangles << 12, as Mesa's
+    /// `ac_build_sendmsg_gs_alloc_req` packs it; the fields are taken as
+    /// 12 bits each): its counts, clamped to the slot counts, go to the
+    /// group's shared memory, then the group meets if the meeting is here.
+    /// An M0 not known leaves the slot counts.
+    fn alloc_request(&mut self, inst: &Inst, b: usize) {
+        let m0 = inst.read(Reg::S(crate::ir::M0)).map(|v| self.i32_of(v));
+        match (m0, self.counts_global, self.s.mesh) {
+            (Some(Ok(m0)), Some(g), Some(mesh)) => {
+                let c = self.cur;
+                let field = |l: &mut Self, shift: u32, max: u32| {
+                    let k = l.s.m.i32(shift);
+                    let f = l.s.m.bin(c, Bin::LShr, m0, k);
+                    let k = l.s.m.i32(0xFFF);
+                    let f = l.s.m.bin(c, Bin::And, f, k);
+                    let max = l.s.m.i32(max);
+                    let over = l.s.m.cmp(c, pred::IUGT, f, max);
+                    l.s.m.select(c, over, max, f)
+                };
+                let v = field(self, 0, mesh.max_vertices);
+                let t = field(self, 12, mesh.max_primitives);
+                for (k, n) in [v, t].into_iter().enumerate() {
+                    let k = self.s.m.i32(k as u32);
+                    let at = self.s.m.element(c, g, k);
+                    self.s.m.store(c, at, n);
+                }
+            }
+            _ => self.emu_counts = super::mesh_emu::EmuCounts::Fallback(4),
+        }
+        if self.count_meeting == Some((b, usize::MAX)) {
+            self.group_meeting();
+        }
+    }
+
+    /// Mesh emulation: the group's (vertex count, triangle count), read
+    /// here; None where the counts are the slot counts.
+    fn emu_counts_here(&mut self) -> Option<(V, V)> {
+        let g = self.counts_global?;
+        let c = self.cur;
+        let mut read = |k: u32| {
+            let k = self.s.m.i32(k);
+            let at = self.s.m.element(c, g, k);
+            self.s.m.load(c, at)
+        };
+        Some((read(0), read(1)))
     }
 
     /// Mesh emulation: the byte of triangle `t`'s slot in group `g`, and the
@@ -4839,6 +5023,10 @@ impl<'a> Lower<'a> {
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
+            Fields::Sopp { imm } if name == "s_sendmsg" && imm & 0xF == GS_ALLOC_REQ && self.count_meeting.is_some() => {
+                self.alloc_request(inst, b);
+                Ok(())
+            }
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
@@ -10495,7 +10683,15 @@ impl<'a> Lower<'a> {
             };
             let mesh_guard = if self.s.mesh_emu {
                 let ok = self.emu_group().1;
-                self.and_guard(mesh_guard, Some(ok))
+                let g = self.and_guard(mesh_guard, Some(ok));
+                // A vertex past the program's count is not written.
+                let within = match self.emu_counts_here() {
+                    Some((vertices, _)) if !primitive => {
+                        Some(self.s.m.cmp(self.cur, pred::IULT, flat, vertices))
+                    }
+                    _ => None,
+                };
+                self.and_guard(g, within)
             } else {
                 mesh_guard
             };
@@ -10622,9 +10818,13 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
+        // Each index is 9 bits at bit 10k; bit 10k + 9 is its edge flag
+        // (Mesa's `ac_pack_prim_export`: "bits 0..8: index 0, bit 9: edge
+        // flag 0", ...). A 10-bit mask read a set edge flag as index + 512,
+        // which culled the triangle.
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x3FF));
+            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {
@@ -10633,6 +10833,17 @@ impl<'a> Lower<'a> {
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
+        }
+        if let Some((vertices, triangles)) = self.emu_counts_here() {
+            // Past the program's counts: a triangle it did not allocate, or
+            // one naming a vertex it did not.
+            let c = self.cur;
+            let past = self.s.m.cmp(c, pred::IUGE, flat, triangles);
+            culled = self.s.m.bin(c, Bin::Or, culled, past);
+            for &i in &indices {
+                let past = self.s.m.cmp(c, pred::IUGE, i, vertices);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
         }
         if self.s.mesh_emu {
             // Group-local indices made global: `g * vertices + local`, a
